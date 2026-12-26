@@ -14,7 +14,7 @@ examples_en:
   - "Forward a WeChat message containing a delivery address and time — auto-trigger order creation without saying 'create order'"
   - "/quickorder 周容，19848755162，蓝光香江国际二期四区1栋601，明天上午送，红玫瑰x11束"
   - "Send an order screenshot and ask to auto-create the order"
-version: 2.7.1
+version: 2.8.0
 author: 老板
 agent_created: true
 ---
@@ -58,11 +58,12 @@ agent_created: true
 
 执行任何建单操作前，先阅读 `references/business_rules.md`。核心五条：
 
-0. **信息齐全直进单（最高优先级）**：地址完整 + 11 位有效电话即视为满足进单条件，直接建单，**不得追问**；收货人缺→「客户」，商品缺→「代配商品」x1 单价 0，单价缺→0，送达时间缺→立即送达，门牌缺→留空。仅在地址/电话本身缺失、地址解析失败、POI 不在南充、登录失效或接口报错时才与用户交互。
+0. **信息齐全直进单（最高优先级）**：地址完整 + 11 位有效电话即视为满足进单条件，直接建单，**不得追问**；收货人缺→「客户」，商品缺→「代配商品」x1，送达时间缺→立即送达，门牌缺→留空。仅在地址/电话本身缺失、地址解析失败、POI 不在南充、登录失效或接口报错时才与用户交互。
 1. 定位统一南充（region=511300，POI 城市校验不过则终止）
-2. 内部备注写 `system_remark`，跑腿可见的 `user_remark` 留空
+2. **备注分流（v2.8.0 更新）**：客户留言/贺卡祝福写 `user_remark`（跑腿可见、打印在留言框）；内部备注、客服备注、原话留档写 `system_remark`。无客户留言时 `user_remark` 留空
 3. 进单前逐项核对，未识别项按规则 0 用占位值补齐，不中断建单、不反问用户
 4. 只建单不自动发单
+5. **图片与详情（v2.8.0）**：一张图片代表一束花，通过图片检索商品库/详情中的同款花束并输出简要花材说明；客户提供详细花材组合时直接填入订单商品栏，不被商品库通用名覆盖；自建订单价格按「消息价 > 商品库价 > 图片命中价 > 兜底价（默认 ¥20，可用 `MYT_DEFAULT_PRICE` 覆盖）」解析，保证后台展示价格
 
 ## 环境依赖
 
@@ -70,6 +71,17 @@ agent_created: true
 - Python 包 `rapidocr_onnxruntime`（图片订单 OCR）
 - 凭据（v2.1.0 起不再硬编码在代码里）：环境变量 `MYT_ACCOUNT`/`MYT_PASSWORD`，或本地文件 `C:\Users\超哥\.workbuddy\.myt_credentials.json`（JSON：`account`/`password` 字段）。凭据缺失且登录态失效时脚本会明确报错指引配置
 - 环境变量可选覆盖：`MYT_CITY`、`CDP_SKILL_DIR`
+
+## 更新记录（v2.8.0，2026-12-26 —— 图片↔详情检索、花材直填、自建订单价格、打印留言框）
+
+依据资料库项目说明与 GitHub `shangpin-flower/quickorder` 排查，修复 4 项：
+
+1. **图片与详情逻辑**：旧版 `--image` / `image` 命令把花束实拍图的 OCR 文字当整条订单消息解析，一张图常被误拆成多商品或建单失败。现改为「一张图片代表一束花」：`describe_flower_materials()` + `match_bouquet_by_image()` 以 8×8 感知哈希在商品库缩略图中检索同款，结合商品详情/规格与 OCR 花材词输出 **≤60 字简要花材说明**；`order_api.py image` / daemon `/image` 仅在 OCR 含电话+地址（订单截图）时才按整条消息建单，纯花束图只返回花材供建单或 `append` 补充。
+2. **详细花材组合直填商品栏**：`parse_message()` 识别带标签（`花材：…`/`商品材料：…`）及无标签（`红玫瑰19枝+白色满天星1扎+尤加利叶2枝`）的详细组合，直接写入 `goods[].name`/`spec` 并标记 `direct_material`，`lookup_goods()` 跳过替换，避免客户指定花材被商品库通用名覆盖。
+3. **自建订单价格**：`_resolve_goods_price_cents()` 按「消息价 > 商品库 SKU > 图片命中价 > 兜底价（默认 ¥20，`MYT_DEFAULT_PRICE` 可覆盖）」解析；基础单占位商品、`_order_fd.total_price`、`update_order` 总价为 0 时均按 goods 补齐，界面不再隐藏价格。
+4. **客户留言写入打印留言框**：`parse_message()` 新增 `customer_message`，与客服/内部备注分流；`_order_fd` / `update_order` 把客户留言写入 `user_remark`（打印框），原话留档与内部备注仍写 `system_remark`。
+
+**验证**：`order_api.py selftest` 38 项全过（新增 6 项 v2.8.0 回归），`run_checks.py` PASS（含真实预览与页面还原）。
 
 ## 更新记录（v2.7.1，2026-12-19 —— 建单后页面回不到 WorkBuddy 新建任务页的残留缺口修复 + 酒店类地址识别）
 
@@ -201,6 +213,7 @@ agent_created: true
 |---|---|---|---|
 | `parse_message(message: str)` | 订单原文 | `dict` | 否 |
 | `parse_image(path: str)` | 图片路径 | `str`（OCR 文本） | 否 |
+| `analyze_image(path: str)` / `merge_image_bouquet(order_d, image_paths)` | 花束图片路径 | `dict`（简要花材说明、是否订单截图）/ 合并后的订单 | 否（检索商品库需登录态） |
 | `MaiyatianClient.parse(msg)` / `.verify(order)` | 原文 / `Order` | `Order` / `list[CheckItem]` | 否 |
 | `MaiyatianClient.preview(msg, city=None)` | 原文 | `Result`（不建单） | 是 |
 | `MaiyatianClient.create(msg, city=None, dry_run=False)` | 原文 | `Result` | 是 |

@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -339,6 +340,144 @@ class TestV271RestoreRegressions(unittest.TestCase):
             self.assertEqual(core._pick_page(fake)['id'], 'B', '应选非麦芽田标签页')
         with mock.patch.object(core, '_page_target_id', 'A'):
             self.assertEqual(core._pick_page(fake)['id'], 'A', '应沿用上次驱动的标签页')
+
+
+class TestV280BouquetImageAndSelfOrder(unittest.TestCase):
+    """v2.8.0：图片↔详情花材检索、详细花材组合直填、自建订单价格、客户留言打印。"""
+
+    def _img_bytes(self, color, pattern=False):
+        import io
+        from PIL import Image, ImageDraw
+        im = Image.new('RGB', (64, 64), color)
+        if pattern:
+            d = ImageDraw.Draw(im)
+            for x in range(0, 64, 8):
+                d.rectangle((x, x % 16, x + 4, 60 - x % 16), fill=(255, 255, 255))
+        buf = io.BytesIO()
+        im.save(buf, format='PNG')
+        return buf.getvalue()
+
+    def test_one_image_one_bouquet_with_brief_materials(self):
+        import myt_auto as core
+        import tempfile
+        target = self._img_bytes((180, 20, 30), pattern=True)
+        other = self._img_bytes((20, 90, 180))
+        catalog = [
+            {'id': 101, 'name': '红玫瑰11朵花束', 'spec': '红玫瑰11朵、白色满天星、尤加利叶',
+             'thumb': 'https://cdn/1.jpg', 'skus': [{'price': '12800'}]},
+            {'id': 102, 'name': '蓝色绣球礼盒', 'spec': '蓝绣球、洋桔梗',
+             'thumb': 'https://cdn/2.jpg', 'skus': [{'price': '19800'}]},
+        ]
+        thumbs = {'https://cdn/1.jpg': target, 'https://cdn/2.jpg': other}
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'bouquet.png')
+            with open(p, 'wb') as f:
+                f.write(target)
+            with mock.patch.object(core, 'ocr_image', return_value=''):
+                b = core.match_bouquet_by_image(p, catalog=catalog,
+                                                thumb_loader=lambda u: thumbs.get(u))
+        self.assertEqual(b['qty'], '1', '一张图片代表一束花')
+        self.assertEqual(b['goods_id'], 101, '应按图片检索命中同款商品详情')
+        self.assertIn('红玫瑰', b['materials'])
+        self.assertIn('满天星', b['materials'])
+        self.assertLessEqual(len(b['materials']), 60, '花材说明应简要')
+        self.assertEqual(b['price'], 128.0)
+
+    def test_analyze_image_returns_bouquet_not_order(self):
+        import myt_auto as core
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'b.png')
+            with open(p, 'wb') as f:
+                f.write(self._img_bytes((200, 40, 40)))
+            with mock.patch.object(core, 'ocr_image', return_value='红玫瑰11朵 满天星'), \
+                 mock.patch.object(core, 'match_bouquet_by_image', return_value={
+                     'name': '红玫瑰11朵、满天星', 'spec': '红玫瑰11朵、满天星',
+                     'materials': '红玫瑰11朵、满天星', 'qty': '1', 'price': None,
+                     'goods_id': 0, 'match_name': '', 'match_score': 0.0,
+                     'direct_material': True, 'from_image': True}), \
+                 mock.patch.object(core, 'load_goods_catalog', return_value=[]):
+                ia = api.analyze_image(p, catalog=[], thumb_loader=lambda u: None)
+        self.assertFalse(ia['is_order_screenshot'], '花束实拍图不是订单截图')
+        self.assertIn('红玫瑰', ia['materials'])
+        order = api.parse_message('庞女士，13649056133，财富天街麻爪爪，明天早上8点送过去')
+        api.merge_image_bouquet(order, [p], catalog=[], thumb_loader=lambda u: None)
+        self.assertEqual(len(order['products']), 1, '一张图只生成一束花商品')
+
+    def test_detailed_flower_combo_directly_in_goods(self):
+        import myt_auto as core
+        msg = ('庞女士，17383939996，四川省南充市顺庆区五星花园茂业百货西文化路75号，'
+               '今天下午15:45送到，花材：红玫瑰19枝+白色满天星1扎+尤加利叶2枝')
+        o = api.parse_message(msg)
+        self.assertTrue(o['products'])
+        p = o['products'][0]
+        self.assertTrue(p.get('direct_material'), '详细花材组合不得被商品库替换')
+        self.assertIn('尤加利叶', p['name'])
+        goods = core._build_goods_list(o)
+        self.assertIn('满天星', goods[0]['spec'])
+        self.assertIn('红玫瑰', goods[0]['name'])
+        self.assertEqual(goods[0]['number'], 1)
+        # lookup_goods 不应覆盖该商品名
+        with mock.patch.object(core, 'js_fetch_get') as fetch:
+            core.lookup_goods(o)
+            fetch.assert_not_called()
+        self.assertIn('尤加利叶', o['products'][0]['name'])
+        checks = dict((c[0], c[1]) for c in core.verify(o))
+        self.assertTrue(all(checks.values()), '详细花材组合核对应通过：%s' % checks)
+
+    def test_unlabeled_detailed_combo_in_goods(self):
+        import myt_auto as core
+        msg = ('客户，17383939996，财富天街麻爪爪，今天下午15:45送到，'
+               '商品：红玫瑰19枝+白色满天星1扎+尤加利叶2枝')
+        o = api.parse_message(msg)
+        goods = core._build_goods_list(o)
+        self.assertEqual(len(goods), 1)
+        self.assertIn('满天星', goods[0]['name'])
+        self.assertTrue(o['products'][0].get('direct_material'))
+
+    def test_self_order_price_always_visible(self):
+        import myt_auto as core
+        o = api.parse_message(MSG_STD)
+        poi = {'name': '财富天街', 'address': '文化路', 'longitude': '106.0', 'latitude': '30.8'}
+        goods = core._build_goods_list(o)
+        self.assertGreater(goods[0]['price'], 0, '自建订单单价不得为 0')
+        fd = dict(core._order_fd(o, poi, goods))
+        self.assertGreater(int(fd['total_price']), 0, '自建订单总价不得为 0，否则界面不展示价格')
+        with mock.patch.object(core, 'dedupe_check', return_value=None), \
+             mock.patch.object(core, '_post_order_edit',
+                               return_value=('{"errno":1,"data":{"id":"123"}}', False)) as post:
+            oid, msg = core.create_base_order(o, poi)
+        self.assertEqual(oid, '123')
+        base_fd = dict(post.call_args[0][0])
+        self.assertGreater(int(base_fd['total_price']), 0, '基础单占位商品也必须有价格')
+        # 改单时详情总价为 0 也要按 goods 重算
+        detail = {'goods': [{'goods_name': '花束', 'goods_price': '8800', 'number': '1'}],
+                  'total_price': '0'}
+        with mock.patch.object(core, 'fetch_order_detail', return_value=(detail, None)), \
+             mock.patch.object(core, '_post_order_edit', return_value=('{"errno":1,"data":{"id":"123"}}', False)):
+            ok, msg = core.update_order('123')
+        self.assertTrue(ok, msg)
+
+    def test_customer_message_goes_to_user_remark(self):
+        import myt_auto as core
+        msg = ('庞女士，13649056133，财富天街麻爪爪，明天早上8点送过去，开业花篮1个，'
+               '客户留言：祝开业大吉，生意兴隆；客服备注：拍照回传')
+        o = api.parse_message(msg)
+        self.assertEqual(o['customer_message'], '祝开业大吉，生意兴隆')
+        poi = {'name': '财富天街', 'address': '文化路', 'longitude': '106.0', 'latitude': '30.8'}
+        fd = dict(core._order_fd(o, poi, core._build_goods_list(o)))
+        self.assertEqual(fd['user_remark'], '祝开业大吉，生意兴隆', '客户留言必须写入打印留言框')
+        self.assertIn('拍照回传', fd['system_remark'])
+        self.assertIn('客户留言：祝开业大吉', fd['system_remark'])
+        # 改单路径同样支持 user_remark
+        detail = {'goods': [{'goods_name': '花篮', 'goods_price': '8800', 'number': '1'}],
+                  'total_price': '8800', 'user_remark': ''}
+        with mock.patch.object(core, 'fetch_order_detail', return_value=(detail, None)), \
+             mock.patch.object(core, '_post_order_edit', return_value=('{"errno":1,"data":{"id":"123"}}', False)) as post:
+            ok, _ = core.update_order('123', user_remark='祝开业大吉')
+        self.assertTrue(ok)
+        fd2 = dict(post.call_args[0][0])
+        self.assertEqual(fd2['user_remark'], '祝开业大吉')
 
 
 class TestCLI(unittest.TestCase):

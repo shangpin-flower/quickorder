@@ -58,6 +58,24 @@ ACCOUNT, PASSWORD = _load_credentials()
 DEFAULT_CITY = os.environ.get('MYT_CITY', '南充')
 CITY_ADCODE = {'南充': '511300'}
 
+# v2.8.0：自建订单（channel_id=other）价格兜底。消息价格 > 商品库 SKU > 图片检索命中价 > 本兜底价。
+# 单价为 0 时麦芽田后台不展示价格，故自建单必须有正金额（可用 MYT_DEFAULT_PRICE 覆盖）。
+DEFAULT_SELF_ORDER_PRICE = float(os.environ.get('MYT_DEFAULT_PRICE', '20') or 20)
+
+# v2.8.0：花材词库（按长度降序匹配，长词优先，用于图片/文本检索后的简要花材说明）
+FLOWER_TOKENS = (
+    '香槟玫瑰', '卡罗拉红玫瑰', '卡罗拉', '戴安娜', '苏醒玫瑰', '粉玫瑰', '白玫瑰', '红玫瑰',
+    '黄玫瑰', '蓝玫瑰', '黑玫瑰', '玫瑰', '香水百合', '白百合', '粉百合', '黄百合', '百合',
+    '洋桔梗', '桔梗', '康乃馨', '向日葵', '绣球', '郁金香', '马蹄莲', '非洲菊', '扶郎',
+    '牡丹', '芍药', '睡莲', '剑兰', '满天星', '尤加利叶', '尤加利', '情人草', '勿忘我',
+    '水晶草', '黄莺', '排草', '龟背叶', '散尾葵', '银叶菊', '雪柳', '银柳', '松虫草',
+    '小雏菊', '雏菊', '洋甘菊', '乒乓菊', '紫罗兰', '风信子', '蝴蝶兰', '石竹',
+    '红掌', '白掌', '多肉', '绿萝', '抱抱桶', '花篮', '礼盒', '蛋糕',
+)
+FLOWER_TOKEN_RE = re.compile('|'.join(re.escape(t) for t in sorted(FLOWER_TOKENS, key=len, reverse=True)))
+FLOWER_COUNT_RE = re.compile(r'(\d{1,3})\s*(支|朵|枝|扎|把|束|个|盆)')
+UNIT_WORDS = {'束', '个', '盒', '份', '篮', '扎', '支', '朵', '枝', '把', '盆'}
+
 # 建单互斥锁（改进3：进程内并发建单串行化）
 CREATE_LOCK = threading.Lock()
 
@@ -162,7 +180,8 @@ def parse_message(raw):
     text = re.sub(r'([零一二三四五六七八九十]{1,3})点(半|钟)?', _cn_hour, text)
     text = re.sub(r'(\d{1,2})点半', r'\1:30', text)
     r = {'receiver':'', 'phone':'', 'booker':'', 'address':'', 'door':'',
-         'delivery':'', 'store':'其他', 'products':[], 'remark':'', 'original':text}
+         'delivery':'', 'store':'其他', 'products':[], 'remark':'',
+         'customer_message':'', 'original':text}
     segs = split_segments(text)
 
     m = PHONE_RE.search(text)
@@ -181,20 +200,30 @@ def parse_message(raw):
         r['receiver'] = re.sub(r'^(收货人?|联系人|客户|买家|订购人?|收件人?)', '', r['receiver']).strip() or r['receiver']
     labeled_addr = label_val(r'地\s*址[：:]\s*([^，,。;；\n]+)')
     # v2.6.0：备注取整行而非截到第一个逗号（祝福语常被中文逗号切断）
+    # v2.8.0：区分「客户留言」（写 user_remark 打印留言框）与「内部备注」（仅 system_remark）；
+    # 一行里可同时出现多个标签（如「客户留言：…；客服备注：…」），按标签边界切分。
     r['remark'] = ''
-    for line in text.splitlines():
-        mm = re.match(r'\s*(?:备注|留言|贺卡)[：:]\s*(.*)$', line)
-        if mm and mm.group(1).strip():
-            r['remark'] = mm.group(1).strip()
-            break
-    if not r['remark']:
-        # 无标签的整行祝福语（客户聊天常见）整行留档，不被逗号切成半句
+    r['customer_message'] = ''
+    _rm_labels = r'(客户留言|买家留言|贺卡留言|贺卡写?|留言|客服备注|内部备注|订单备注|备注)'
+    _rm_iter = re.finditer(
+        r'(?:^|[，,；;。\n])\s*' + _rm_labels + r'[：:]\s*(.*?)'
+        r'(?=(?:[，,；;。\n])\s*' + _rm_labels + r'[：:]|$)', text, re.S)
+    for mm in _rm_iter:
+        label, val = mm.group(1), mm.group(2).strip(' ；;，,')
+        if not val:
+            continue
+        r['remark'] = val
+        if re.search(r'留言|贺卡', label) or re.search(r'祝你|生日快乐|愿你|祝福|岁岁平安|万事如意', val):
+            r['customer_message'] = val
+    if not r['customer_message']:
+        # 无标签的整行祝福语（客户聊天常见）整行留档，不被逗号切成半句，并写入打印留言框
         for line in text.splitlines():
             s = line.strip()
             if (4 <= len(s) <= 120
                     and re.search(r'祝你|生日快乐|愿你|祝福|岁岁平安|万事如意', s)
                     and not re.search(r'1[3-9]\d{9}|\d+\s*(?:束|支|朵|个|盒|份|元)', s)):
                 r['remark'] = s
+                r['customer_message'] = s
                 break
     r['booker'] = label_val(r'预\s*定\s*人[：:]?\s*(1[3-9]\d{9})')
 
@@ -294,6 +323,20 @@ def parse_message(raw):
             continue
         if r['phone'] and r['phone'] in seg:
             continue
+        # v2.8.0：无显式 xN 的详细花材组合（「红玫瑰19枝+满天星1扎+尤加利2枝」）
+        # 优先直接作为商品栏内容，不被数量正则拆成单个花材
+        combo_tokens = set(FLOWER_TOKEN_RE.findall(seg))
+        if (len(combo_tokens) >= 2 and FLOWER_COUNT_RE.search(seg)
+                and re.search(r'[+＋、&＆]|加|配', seg) and len(seg) <= 80
+                and not re.search(r'[xX*×]\s*\d', seg)
+                and not re.search(r'号码|电话|手机|地址|收货', seg)):
+            pm = price_re.search(seg)
+            price = float(pm.group(1)) if pm else None
+            r['products'].append({'name': seg[:60], 'qty': '1', 'price': price,
+                                  'spec': seg, 'direct_material': True,
+                                  'materials': describe_flower_materials(seg)})
+            consumed.add(seg)
+            continue
         item = None
         m1 = prod_re1.search(seg) if not re.search(r'号码|电话|手机|地址|收货', seg) else None
         m2 = prod_re2.search(seg)
@@ -315,29 +358,54 @@ def parse_message(raw):
                     consumed.add(segs[idx + 1])
             r['products'].append({'name': item[0], 'qty': item[1], 'price': price})
         elif re.search(r'备注|留言|贺卡', seg) and not r['remark']:
-            rm = re.sub(r'^(订单)?(备注|留言|贺卡写?|贺卡)[:：]?', '', seg).strip('“”"\' ')
+            rm = re.sub(r'^(订单)?(客户|买家)?(备注|留言|贺卡写?|贺卡)[:：]?', '', seg).strip('“”"\' ')
             if rm:
                 r['remark'] = rm
+                if re.search(r'留言|贺卡', seg):
+                    r['customer_message'] = rm
         elif 3 <= len(seg) <= 30 and not r['remark'] \
                 and not re.search(r'今天|今日|明天|明日|后天|上午|早上|中午|下午|晚上|夜里|立即|尽快|马上|加急|送过来|送达|送到|发货|寄', seg) \
                 and re.search(r'贺|祝|写|卡|留言|愿|要求|轻放|易碎', seg, re.I):
             r['remark'] = seg
-    # 花材/材料/配置说明不单独成商品，并入前一条商品的规格（spec）
-    mat_labels = re.compile(r'^(商品材料|花材|材料|配置|规格|主材|辅材)[:：]?')
+            if re.search(r'贺|祝|留言|愿', seg):
+                r['customer_message'] = seg
+    # v2.8.0：详细花材组合直接填入订单商品栏（spec/name），并标记 direct_material
+    # 防止 lookup_goods 用商品库通用名覆盖客户指定的花材明细
+    mat_labels = re.compile(r'^(商品材料|花材(?:组合|清单)?|材料|配置|规格|主材|辅材)[:：]?')
+    mat_parts = []
     for i, seg in enumerate(segs):
-        if not mat_labels.match(seg):
+        m_mat = mat_labels.match(seg)
+        if not m_mat and not mat_parts:
             continue
-        material = mat_labels.sub('', seg).strip()
+        if m_mat:
+            material = mat_labels.sub('', seg).strip()
+        else:
+            if (re.match(r'^(备注|留言|贺卡|地址|电话|配送时间|送达时间|商品|客户|收货人)', seg)
+                    or (r['phone'] and r['phone'] in seg)
+                    or re.search(r'\d+\s*元|今天|明天|上午|下午|晚上', seg)):
+                break
+            material = seg
+        if not material or len(material) > 80:
+            break
+        mat_parts.append(material)
+        if not m_mat and not FLOWER_TOKEN_RE.search(material):
+            break
+    combo = '、'.join(m for m in mat_parts if m)
+    if combo:
         mat_only = re.compile(r'满天星|尤加利|配草|绿叶|满天|星|尤加|百合|康乃馨|桔梗|绣球')
         for p in list(r['products']):
             nm = p.get('name') or ''
-            if nm and (nm in material or re.search(mat_only, nm)):
+            if nm and (nm in combo or re.search(mat_only, nm)):
                 r['products'].remove(p)
         if r['products']:
-            spec = ('；'.join(x for x in [r['products'][0].get('spec', ''), material] if x))
+            spec = ('；'.join(x for x in [r['products'][0].get('spec', ''), combo] if x))
             r['products'][0]['spec'] = spec
-        elif material:
-            r['remark'] = (r['remark'] + '；' if r['remark'] else '') + material
+            r['products'][0]['direct_material'] = True
+            r['products'][0]['materials'] = describe_flower_materials(combo)
+        else:
+            r['products'].append({'name': combo[:60], 'qty': '1', 'price': None,
+                                  'spec': combo, 'direct_material': True,
+                                  'materials': describe_flower_materials(combo)})
     if not r['products']:
         for seg in segs:
             if re.search(r'花束|玫瑰|百合|康乃馨|向日葵|绣球|花篮|蛋糕|礼盒|花材|永生花|香皂花', seg) \
@@ -345,6 +413,17 @@ def parse_message(raw):
                 kw = re.search(r'(开业花篮|花篮|花束|玫瑰|百合|康乃馨|向日葵|绣球|蛋糕|礼盒|花材|永生花|香皂花)', seg)
                 name = kw.group(1) if (kw and (seg.startswith('【') or len(seg) > 8)) else seg
                 r['products'].append({'name': name, 'qty': '1', 'price': None})
+    # 无标签的详细花材组合（「红玫瑰19枝+白色满天星1扎+尤加利2枝」）直接成为唯一商品
+    if not r['products']:
+        for seg in segs:
+            tokens = set(FLOWER_TOKEN_RE.findall(seg))
+            if (len(tokens) >= 2 and FLOWER_COUNT_RE.search(seg)
+                    and re.search(r'[+＋、&＆]|加|配', seg) and len(seg) <= 80
+                    and (not r['phone'] or r['phone'] not in seg)):
+                r['products'].append({'name': seg[:60], 'qty': '1', 'price': None,
+                                      'spec': seg, 'direct_material': True,
+                                      'materials': describe_flower_materials(seg)})
+                break
     if r['receiver']:
         cleaned = re.sub(r'^(收货人?|联系人|客户|买家|订购人?|收件人?)', '', r['receiver']).strip()
         # v2.6.0：启发式会把电话前的「有电梯/顶楼」并入姓名，这里剥离设施性前缀
@@ -368,13 +447,21 @@ def verify(order):
     add('期望送达', bool(order['delivery']), order['delivery'])
     if order['products']:
         for p in order['products']:
-            name_ok = p['name'] in orig
-            qty_base = re.sub(r'[束支朵个盒份箱斤瓶杯扎]', '', p['qty'])
-            qty_ok = qty_base in orig
+            if p.get('direct_material'):
+                # 详细花材组合由多段拼接/规范化，按花材词逐项与原消息核对
+                mats = set(FLOWER_TOKEN_RE.findall(p.get('spec') or p['name']))
+                name_ok = bool(mats) and all(m in orig for m in mats)
+                qty_ok = True
+            else:
+                name_ok = p['name'] in orig
+                qty_base = re.sub(r'[束支朵个盒份箱斤瓶杯扎]', '', p['qty'])
+                qty_ok = qty_base in orig
             add('商品: ' + p['name'], name_ok and qty_ok, 'x' + p['qty'] + ('' if p['price'] is None else ' 单价' + str(p['price']) + '元'))
     else:
         add('商品明细', False, '未识别到商品，请人工补充')
     add('订单备注', (not order['remark']) or order['remark'] in orig, order['remark'] or '无')
+    if order.get('customer_message'):
+        add('客户留言(打印)', order['customer_message'] in orig, order['customer_message'])
     return checks
 
 # ============ 三、CDP 浏览器驱动（懒加载 + 单连接 + awaitPromise） ============
@@ -826,24 +913,190 @@ def delivery_time_unix(delivery_str):
         tm = re.search(r'(\d{1,2}):(\d{2})', delivery_str)
         if tm:
             hour, minute = int(tm.group(1)), int(tm.group(2))
+        else:
+            # v2.7.2：支持中文时刻「12点」「8点半」「9点15分」（此前只认冒号格式，
+            # 「12点前」解析失败回退 now+2h，跨过午夜后送达时间直接错天）
+            td = re.search(r'(\d{1,2})点(?:半|((?:\d{1,2})分?))?', delivery_str)
+            if td:
+                hour = int(td.group(1))
+                if td.group(0).endswith('半'):
+                    minute = 30
+                elif td.group(2):
+                    minute = int(re.sub(r'[^\d]', '', td.group(2)) or 0)
         if ('下午' in delivery_str or '晚上' in delivery_str) and hour < 12:
             hour += 12
+        if ('晚上' in delivery_str or '半夜' in delivery_str or '深夜' in delivery_str) and hour == 12:
+            # v2.7.2：晚上12点 = 午夜 24:00（次日 0 点），不是中午 12 点
+            hour = 0
+            base = base + datetime.timedelta(days=1)
         t = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if t <= now:
             t = now + datetime.timedelta(hours=2)
     return str(int(t.timestamp()))
 
 def build_internal_remark(order):
-    """内部备注（仅商家可见，跑腿不可见）：客户备注 + 原话留档"""
+    """内部备注（仅商家可见，跑腿不可见）：客户备注 + 客户留言留档 + 原话留档。
+    v2.8.0：客户留言同时写入 user_remark（打印留言框），此处仅做内部留档。"""
     parts = []
-    if order['remark']:
-        parts.append('客户备注：' + order['remark'])
+    cm = order.get('customer_message') or ''
+    if order.get('remark'):
+        label = '客户备注：' if (cm and cm == order['remark']) else '内部备注：'
+        parts.append(label + order['remark'])
+    if cm and cm != order.get('remark'):
+        parts.append('客户留言：' + cm)
     parts.append('原话：' + order['original'][:200])
     return ' ｜ '.join(parts)
 
+# ============ v2.8.0：图片 ↔ 详情 / 花材简要说明 ============
+def describe_flower_materials(text):
+    """从商品名/规格/OCR 文本抽取花材并生成简要说明（去重、≤60 字）。"""
+    if not text:
+        return ''
+    text = str(text)
+    used = [False] * len(text)
+    parts = []
+    for m in FLOWER_TOKEN_RE.finditer(text):
+        if any(used[m.start():m.end()]):
+            continue
+        for i in range(m.start(), m.end()):
+            used[i] = True
+        token = m.group(0)
+        # 就近取数量（如「红玫瑰11朵」），只取紧邻 0~3 字符内的数量
+        window = text[m.end():m.end() + 4]
+        cm = FLOWER_COUNT_RE.match(window)
+        if cm and cm.group(2) in UNIT_WORDS - {'支', '朵', '枝', '扎', '把'}:
+            continue
+        if cm and cm.group(2) in ('支', '朵', '枝', '扎', '把'):
+            token = token + cm.group(1) + cm.group(2)
+        if token not in parts:
+            parts.append(token)
+    brief = '、'.join(parts)
+    return brief[:60]
+
+
+def load_goods_catalog(limit=60):
+    """只读商品库列表（含缩略图/名称/规格/价格），供以图搜花材使用。"""
+    try:
+        raw = js_fetch_get('/goods/?f=json&page=1&limit=%d' % int(limit))
+        j = json.loads(raw)
+        items = (j.get('data') if isinstance(j, dict) else None) or []
+        return [g for g in items if isinstance(g, dict)]
+    except Exception:
+        return []
+
+
+def _image_dhash(path_or_bytes):
+    """8x8 差分感知哈希（64 bit）；返回整数，异常返回 None。"""
+    try:
+        from io import BytesIO
+        from PIL import Image
+        src = BytesIO(path_or_bytes) if isinstance(path_or_bytes, (bytes, bytearray)) else path_or_bytes
+        with Image.open(src) as im:
+            g = im.convert('L').resize((9, 8), Image.Resampling.LANCZOS)
+            px = list(g.getdata())
+        bits = 0
+        for r in range(8):
+            for c in range(8):
+                bits = (bits << 1) | (1 if px[r * 9 + c] > px[r * 9 + c + 1] else 0)
+        return bits
+    except Exception:
+        return None
+
+
+def _fetch_thumb_bytes(url):
+    """在页面上下文拉取图片缩略图字节（同源/CDN 均可，失败返回 None）。"""
+    if not url:
+        return None
+    url = ('https:' + url) if url.startswith('//') else url
+    if not str(url).startswith('http'):
+        return None
+    try:
+        import base64
+        js = ("(function(){return fetch(%s,{credentials:'omit'}).then(function(r){return r.blob();})"
+              ".then(function(b){return new Promise(function(res,rej){var fr=new FileReader();"
+              "fr.onload=function(){res(String(fr.result).split(',')[1]||'');};"
+              "fr.onerror=rej;fr.readAsDataURL(b);});});})()") % json.dumps(url)
+        b64 = evaluate_async(js, timeout_s=8)
+        return base64.b64decode(b64) if b64 else None
+    except Exception:
+        return None
+
+
+def match_bouquet_by_image(image_path, catalog=None, thumb_loader=None):
+    """一张图片代表一束花：以图检索商品库/详情中的同款花束，输出简要花材说明。
+
+    返回 dict：{name, spec, materials, qty, price, goods_id, match_name,
+                match_score, direct_material, from_image}。
+    检索失败不抛异常，降级为 OCR 文本里的花材简要说明。
+    """
+    import os
+    ocr_text = ''
+    try:
+        ocr_text = ocr_image(image_path) if os.path.isfile(image_path) else ''
+    except Exception:
+        ocr_text = ''
+    target_hash = _image_dhash(image_path)
+    items = catalog if catalog is not None else load_goods_catalog()
+    loader = thumb_loader or _fetch_thumb_bytes
+    best, best_dist, best_goods = None, 65, None
+    if target_hash is not None:
+        for g in (items or [])[:60]:
+            thumb = g.get('thumb') or g.get('pic') or ''
+            try:
+                raw = loader(thumb)
+            except Exception:
+                raw = None
+            gh = _image_dhash(raw) if raw else None
+            if gh is None:
+                continue
+            dist = (target_hash ^ gh).bit_count()
+            if dist < best_dist:
+                best, best_dist, best_goods = g, dist, g
+    match_name = ''
+    price = None
+    goods_id = 0
+    if best_goods is not None and best_dist <= 16:
+        match_name = best_goods.get('name') or ''
+        goods_id = best_goods.get('id') or 0
+        detail_text = ' '.join(str(best_goods.get(k) or '') for k in
+                               ('name', 'spec', 'description', 'goods_desc', 'detail'))
+        for sku in (best_goods.get('skus') or []):
+            pv = sku.get('price')
+            if pv and float(pv) > 0:
+                price = round(float(pv) / 100, 2)
+                break
+    else:
+        best_goods = None
+    # 简要花材说明：优先匹配商品详情，其次 OCR 花材词，最后兜底商品名
+    materials = describe_flower_materials(detail_text) if best_goods else ''
+    if not materials:
+        materials = describe_flower_materials(ocr_text)
+    if not materials and match_name:
+        materials = describe_flower_materials(match_name)
+    brief = materials or (match_name[:60] if match_name else '花束')
+    return {
+        'name': brief, 'spec': materials, 'materials': materials,
+        'qty': '1', 'price': price, 'goods_id': goods_id,
+        'match_name': match_name, 'match_score': round(1 - best_dist / 64.0, 3) if best_goods else 0.0,
+        'direct_material': True, 'from_image': True,
+    }
+
+
+def _resolve_goods_price_cents(p, catalog_price=None):
+    """自建订单价格解析：消息价 > 商品库价 > 兜底价，保证后台展示价格。"""
+    for v in (p.get('price'), catalog_price):
+        try:
+            if v is not None and float(v) > 0:
+                return int(round(float(v) * 100))
+        except (TypeError, ValueError):
+            continue
+    return int(round(DEFAULT_SELF_ORDER_PRICE * 100))
+
+
 def lookup_goods(order):
-    """改进2：页面内 Promise.all 一次并发查询全部商品（原来逐商品串行 N 次往返）。"""
-    prods = [p for p in order['products'] if p.get('name')]
+    """改进2：页面内 Promise.all 一次并发查询全部商品（原来逐商品串行 N 次往返）。
+    v2.8.0：客户已提供详细花材组合（direct_material）时不拿商品库名覆盖商品栏。"""
+    prods = [p for p in order['products'] if p.get('name') and not p.get('direct_material')]
     if not prods:
         return
     queries = ','.join(json.dumps(_urlenc(p['name'])) for p in prods)
@@ -900,20 +1153,26 @@ def lookup_goods(order):
             p['name'], best.get('name', '')[:24], ' (已带图)' if thumb else ''))
 
 def _build_goods_list(order):
-    """解析结果 → 麦芽田 goods 数组（create/enrich 共用）。"""
+    """解析结果 → 麦芽田 goods 数组（create/enrich 共用）。
+    v2.8.0：详细花材组合直接落商品栏；单价缺失时用自建订单兜底价，避免 0 元不展示价格。"""
     goods = []
     for p in order['products']:
-        price_cents = int(round((p['price'] or 0) * 100))
+        price_cents = _resolve_goods_price_cents(p)
         qty_raw = str(p.get('qty') or '')
         name = p['name']
         spec = p.get('spec', '')
-        # v2.6.0：「33支红玫瑰花束」是 1 束的规格，不是 33 件；
-        # 否则 number=33，金额放大 33 倍。
-        sm = re.fullmatch(r'(\d+)\s*(支|朵)', qty_raw)
-        if sm and re.search(r'束|盒|篮', name):
-            name = qty_raw + name
-            spec = '；'.join(x for x in (spec, qty_raw) if x)
+        if p.get('direct_material'):
+            # 客户给的是整束花材组合：名称/规格直接采用，数量按 1 束处理
             qty_raw = '1'
+            spec = spec or name
+        else:
+            # v2.6.0：「33支红玫瑰花束」是 1 束的规格，不是 33 件；
+            # 否则 number=33，金额放大 33 倍。
+            sm = re.fullmatch(r'(\d+)\s*(支|朵)', qty_raw)
+            if sm and re.search(r'束|盒|篮', name):
+                name = qty_raw + name
+                spec = '；'.join(x for x in (spec, qty_raw) if x)
+                qty_raw = '1'
         qty_num = re.sub(r'[^\d]', '', qty_raw) or '1'
         goods.append({'id': 0, 'sku_id': 0, 'sku_code': '',
                       'goods_id': p.get('goods_id', 0),
@@ -922,7 +1181,8 @@ def _build_goods_list(order):
                       'spec': spec})
     if not goods:
         goods.append({'id': 0, 'sku_id': 0, 'sku_code': '', 'goods_id': 0,
-                      'name': order['remark'] or '代配商品', 'price': 0, 'number': 1,
+                      'name': order.get('customer_message') or order.get('remark') or '代配商品',
+                      'price': _resolve_goods_price_cents({}), 'number': 1,
                       'thumb': '', 'goods_channel_id': 0, 'spec': ''})
     return goods
 
@@ -1008,6 +1268,11 @@ def _submit_order(fd, order):
 def _order_fd(order, poi, goods, total_cents=0, image_urls=None):
     # v2.3.1 修复：创建订单时同步提交 media_images（订单图片），与改单字段一致；
     # 图片在上传前已拿到云端 URL，缺省为空数组（与后台建单表单行为一致）
+    # v2.8.0：自建订单金额按最终 goods 计算并设兜底价，0 元时后台不展示价格；
+    # 客户留言写入 user_remark（打印留言框），内部信息仍留在 system_remark。
+    goods_sum = sum(int(g.get('price') or 0) * int(g.get('number') or 1) for g in (goods or []))
+    if not total_cents or int(total_cents) <= 0:
+        total_cents = goods_sum or int(round(DEFAULT_SELF_ORDER_PRICE * 100))
     fd = [
         ('id', '0'), ('shop_id', '0'), ('shop_name', ''), ('city', ''), ('status', ''),
         ('channel_id', 'other'), ('remark_id', '0'), ('extend_code', ''),
@@ -1020,8 +1285,9 @@ def _order_fd(order, poi, goods, total_cents=0, image_urls=None):
         ('longitude', poi.get('longitude', '0.00')), ('latitude', poi.get('latitude', '0.00')),
         ('gcj02_longitude', poi.get('longitude', '0.00')), ('gcj02_latitude', poi.get('latitude', '0.00')),
         ('total_price', str(total_cents)),
-        # 二建单规则：跑腿可见字段(user_remark)留空，内部信息全部写入 system_remark
-        ('user_remark', ''),
+        # v2.8.0：客户留言写入 user_remark（跑腿可见、打印在留言框）；
+        # 内部备注/原话留档仍写 system_remark，两者分流不混淆。
+        ('user_remark', order.get('customer_message') or ''),
         ('system_remark', build_internal_remark(order)), ('is_hand', '1'),
         ('invoice_title', ''), ('taxer_id', ''), ('pay_type', '0'),
         ('goods', json.dumps(goods, ensure_ascii=False)),
@@ -1045,7 +1311,7 @@ def create_base_order(order, poi, image_urls=None):
         return None, '重复请求：%.0f 秒内已尝试过同样的订单且结果未知，请先在后台核对，避免重复建单' % (
             time.time() - dup['ts'])
     goods = [{'id': 0, 'sku_id': 0, 'sku_code': '', 'goods_id': 0,
-              'name': '代配商品', 'price': 0, 'number': 1,
+              'name': '代配商品', 'price': _resolve_goods_price_cents({}), 'number': 1,
               'thumb': '', 'goods_channel_id': 0, 'spec': ''}]
     fd = _order_fd(order, poi, goods, image_urls=image_urls)
     with CREATE_LOCK:
@@ -1081,6 +1347,7 @@ def enrich_order(order_id, order, note=None, image_urls=None):
     locked = ['real_name', 'phone', 'phone_extend', 'map_address', 'address',
               'longitude', 'latitude', 'gcj02_longitude', 'gcj02_latitude']
     ok, msg = update_order(order_id, goods=goods, system_remark=new_remark,
+                           user_remark=(order.get('customer_message') or None),
                            locked_fields=locked, image_urls=image_urls)
     return ok, msg, goods
 
@@ -1220,9 +1487,11 @@ def fetch_order_detail(order_id):
     except Exception:
         return None, '读取异常: ' + str(raw)[:120]
 
-def update_order(order_id, image_urls=None, goods=None, system_remark=None, locked_fields=None, phone=None, real_name=None):
+def update_order(order_id, image_urls=None, goods=None, system_remark=None, locked_fields=None,
+                 phone=None, real_name=None, user_remark=None):
     """修改已建订单。改进4：locked_fields 写入 disallow_modify_fields[]，
-    本次未改动的关键字段声明为禁止修改，防止覆盖他人并发编辑。"""
+    本次未改动的关键字段声明为禁止修改，防止覆盖他人并发编辑。
+    v2.8.0：支持写 user_remark（打印留言框），并在原总价为 0 时按 goods 重算价格。"""
     detail, err = fetch_order_detail(order_id)
     if err:
         return False, err
@@ -1236,6 +1505,13 @@ def update_order(order_id, image_urls=None, goods=None, system_remark=None, lock
                 media.append(u)
     # v2.6.0：未显式传 goods 时，服务端字段需转换成提交字段，否则单价被清零
     goods_val = goods if goods is not None else [_to_submit_goods(g) for g in (detail.get('goods') or [])]
+    goods_sum = sum(int(x.get('price') or 0) * int(x.get('number') or 1) for x in goods_val)
+    total_cents = g('total_price', '0')
+    try:
+        if not int(total_cents or 0) and goods_sum:
+            total_cents = str(goods_sum)
+    except (TypeError, ValueError):
+        total_cents = str(goods_sum or int(round(DEFAULT_SELF_ORDER_PRICE * 100)))
     fd = [
         ('id', str(order_id)), ('shop_id', str(g('shop_id', '0'))), ('shop_name', g('shop_name')),
         ('city', g('city')), ('status', g('status')), ('channel_id', g('channel_id', 'other')),
@@ -1248,7 +1524,8 @@ def update_order(order_id, image_urls=None, goods=None, system_remark=None, lock
         ('longitude', str(g('longitude') or '0.00')), ('latitude', str(g('latitude') or '0.00')),
         ('gcj02_longitude', str(g('gcj02_longitude') or '0.00')),
         ('gcj02_latitude', str(g('gcj02_latitude') or '0.00')),
-        ('total_price', str(g('total_price', '0'))), ('user_remark', g('user_remark')),
+        ('total_price', str(total_cents)),
+        ('user_remark', user_remark if user_remark is not None else g('user_remark')),
         ('system_remark', system_remark if system_remark is not None else g('system_remark')),
         ('is_hand', str(g('is_hand', '1'))), ('invoice_title', g('invoice_title')),
         ('taxer_id', g('taxer_id')), ('pay_type', str(g('pay_type', '0'))),
@@ -1330,16 +1607,28 @@ def main():
     ap.add_argument('--fast', action='store_true', help='渐进式建单：先建基础单（电话+地址），再增量补充商品/备注')
     args = ap.parse_args()
 
+    image_bouquet = None
     if args.image:
-        print('【0/5】图片 OCR 提取文字：%s' % args.image)
+        print('【0/5】图片检索花材（一张图片代表一束花）：%s' % args.image)
         raw = ocr_image(args.image)
-        print('  识别结果：')
+        print('  OCR 识别结果：')
         for line in raw.splitlines():
             print('    ' + line)
-        if not raw.strip():
-            print('❌ 图片未识别出文字'); sys.exit(1)
-        phase('OCR')
+        image_bouquet = match_bouquet_by_image(args.image)
+        print('  图片检索花材简要说明：%s%s' % (
+            image_bouquet['materials'] or '未命中具体花材',
+            ('（匹配商品：%s）' % image_bouquet['match_name']) if image_bouquet['match_name'] else ''))
+        phase('图片检索')
         print()
+        # v2.8.0：纯花束实拍图不含地址/电话，不能把 OCR 文字当整条订单解析
+        if not (PHONE_RE.search(raw) and parse_message(raw).get('address')):
+            if args.dry_run:
+                print('  一张图片代表一束花，已检索花材简要说明；'
+                      '补齐电话+地址后与图片一起传入即可建单')
+                return
+            print('❌ 图片未包含电话+地址，按规则 0 需补齐电话+地址后建单'
+                  '（可先记录花材简要说明：%s）' % (image_bouquet['materials'] or '花束'))
+            sys.exit(1)
     elif args.file:
         with open(args.file, 'r', encoding='utf-8') as f:
             raw = f.read()
@@ -1353,6 +1642,8 @@ def main():
     print('=' * 52)
     print('【1/5】解析订单消息')
     order = parse_message(raw)
+    if image_bouquet and not any(p.get('direct_material') for p in order['products']):
+        order['products'] = [dict(image_bouquet)]
     phase('解析')
     print('  收货人：%s　手机号：%s' % (order['receiver'], order['phone']))
     print('  地址：%s　门牌：%s' % (order['address'], order['door']))
@@ -1361,6 +1652,8 @@ def main():
         print('  商品：%s x%s%s' % (p['name'], p['qty'], '' if p['price'] is None else ' @%s元' % p['price']))
     if order['remark']:
         print('  备注：%s' % order['remark'])
+    if order.get('customer_message'):
+        print('  客户留言(打印)：%s' % order['customer_message'])
 
     print('【2/5】与原消息逐项核对')
     all_ok = True

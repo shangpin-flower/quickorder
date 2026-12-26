@@ -141,17 +141,29 @@ def _dispatch(action, payload):
     image_paths = payload.get('image_paths')   # v2.3.1：消息附带图片（本地路径列表）
     if action == 'image':
         # v2.6.0：OCR 在常驻进程内跑（引擎预热常驻），CLI 只传路径。
-        # 原实现在 CLI 进程冷启动 RapidOCR，每张图多付 ~5s。
+        # v2.8.0：一张图片代表一束花，先通过图片检索花材简要说明；
+        # 只有含电话+地址的订单截图才按整条消息建单，纯花束图只输出花材说明。
+        from order_api import analyze_image as _analyze_image
         path = payload.get('path') or ''
-        text = core.ocr_image(path).strip()
-        if not text:
+        ia = _analyze_image(path)
+        text = ia['ocr_text'].strip()
+        if not text and not ia['bouquet'].get('materials'):
             return {'success': False, 'action': 'image', 'city': city,
-                    'error': '图片未识别出文字', 'ocr_text': '', 'dry_run': bool(payload.get('dry_run'))}
+                    'error': '图片未识别出文字或花材', 'ocr_text': '',
+                    'image_analysis': ia, 'dry_run': bool(payload.get('dry_run'))}
+        if not ia['is_order_screenshot']:
+            d = {'success': True, 'action': 'image', 'city': city,
+                 'dry_run': bool(payload.get('dry_run')), 'goods': [ia['bouquet']],
+                 'image_analysis': ia, 'ocr_text': text,
+                 'logs': ['一张图片代表一束花，已检索花材简要说明；'
+                          '补齐电话+地址后配合 --image 建单，或用 append 补充到已有订单']}
+            return d
         msg = payload.get('message') or text
         r = c.create(msg, city=city, dry_run=bool(payload.get('dry_run')),
                      image_paths=[path])
         d = r.to_dict()
         d['ocr_text'] = text
+        d['image_analysis'] = ia
         return d
     if action == 'message':
         # v2.3.0：自动建单统一入口（语义触发：电话+地址建单 / 窗口期补充 / no_op / rejected）

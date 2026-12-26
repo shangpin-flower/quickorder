@@ -95,6 +95,7 @@ class Order:
     store: str = '其他'
     products: List[Dict[str, Any]] = field(default_factory=list)
     remark: str = ''
+    customer_message: str = ''
     original: str = ''
 
     @classmethod
@@ -124,6 +125,7 @@ class Result:
     dry_run: bool = False
     goods: List[Dict[str, Any]] = field(default_factory=list)
     image_urls: List[str] = field(default_factory=list)   # v2.3.1：已附加到订单的云端图片 URL
+    image_analysis: Optional[Dict[str, Any]] = None       # v2.8.0：图片检索花材简要说明
     error: Optional[str] = None
     logs: List[str] = field(default_factory=list)
 
@@ -154,6 +156,45 @@ def parse_image(image_path: str) -> str:
     返回: 识别出的文本
     """
     return core.ocr_image(image_path)
+
+
+def analyze_image(image_path: str, catalog=None, thumb_loader=None) -> dict:
+    """v2.8.0：一张图片代表一束花，通过图片检索花材并给出简要说明。
+
+    返回 dict(ocr_text, bouquet, materials, match_name, match_score,
+              is_order_screenshot)。is_order_screenshot 表示 OCR 里含电话+地址，
+            可当整条订单消息建单；纯花束实拍图只能作为商品补充。
+    """
+    text = core.ocr_image(image_path)
+    bouquet = core.match_bouquet_by_image(image_path, catalog=catalog, thumb_loader=thumb_loader)
+    try:
+        parsed = core.parse_message(text) if text.strip() else {}
+        is_order = bool(parsed.get('phone') and parsed.get('address'))
+    except Exception:
+        is_order = False
+    return {
+        'ocr_text': text, 'bouquet': bouquet,
+        'materials': bouquet.get('materials', ''),
+        'match_name': bouquet.get('match_name', ''),
+        'match_score': bouquet.get('match_score', 0.0),
+        'is_order_screenshot': is_order,
+    }
+
+
+def merge_image_bouquet(order_d: Dict[str, Any], image_paths: Optional[List[str]],
+                        catalog=None, thumb_loader=None) -> Dict[str, Any]:
+    """v2.8.0：把图片检索到的花材简要说明写入订单商品栏（1 张图 = 1 束花）。
+    客户已提供详细花材组合时不覆盖。"""
+    if not image_paths:
+        return order_d
+    existing = order_d.get('products') or []
+    if any(p.get('direct_material') for p in existing):
+        return order_d
+    bouquets = [core.match_bouquet_by_image(p, catalog=catalog, thumb_loader=thumb_loader)
+                for p in image_paths[:1]]  # 一张主图代表一束花，避免多图被拆成多商品
+    if bouquets:
+        order_d['products'] = bouquets + [p for p in existing if not p.get('from_image')]
+    return order_d
 
 
 def _checks_to_dataclass(order_d: Dict[str, Any]) -> List[CheckItem]:
@@ -206,6 +247,10 @@ class MaiyatianClient:
         """纯 OCR -> 文本。"""
         return self._call(core.ocr_image, image_path)
 
+    def analyze_image(self, image_path: str) -> dict:
+        """v2.8.0：图片检索花材简要说明（一张图片代表一束花）。"""
+        return analyze_image(image_path)
+
     def verify(self, order: Union[Order, Dict[str, Any]]) -> List[CheckItem]:
         """纯核对 -> list[CheckItem]。"""
         d = order.to_core() if isinstance(order, Order) else dict(order)
@@ -230,6 +275,7 @@ class MaiyatianClient:
         city = city or self.city
         try:
             order_d = parse_message(message)
+            merge_image_bouquet(order_d, image_paths)
             checks = _checks_to_dataclass(order_d)
             all_ok = all(c.ok for c in checks)
 
@@ -298,6 +344,7 @@ class MaiyatianClient:
         city = city or self.city
         try:
             order_d = parse_message(message)
+            merge_image_bouquet(order_d, image_paths)
             checks = _checks_to_dataclass(order_d)
             all_ok = all(c.ok for c in checks)
             if not order_d.get('phone') or not order_d.get('address'):
@@ -377,7 +424,9 @@ class MaiyatianClient:
             self._call(core.ensure_browser)
             self._call(core.ensure_login)
             order_d = parse_message(message)
-            ok, msg, goods = self._call(core.enrich_order, str(order_id), order_d)
+            merge_image_bouquet(order_d, image_paths)
+            ok, msg, goods = self._call(core.enrich_order, str(order_id), order_d,
+                                        image_urls=None)
             image_urls: List[str] = []
             if image_paths:
                 ok2, msg2, image_urls = self._call(core.attach_images_to_order,
@@ -629,7 +678,9 @@ def auto_handle_message(message: str, city: Optional[str] = None,
         checks = [asdict(x) for x in _checks_to_dataclass(order_d)]
         all_ok = all(ch['ok'] for ch in checks)
         has_phone, has_addr = bool(order_d.get('phone')), bool(order_d.get('address'))
-        has_content = bool(order_d.get('products') or order_d.get('remark') or order_d.get('door'))
+        has_content = bool(order_d.get('products') or order_d.get('remark')
+                           or order_d.get('customer_message') or order_d.get('door')
+                           or image_paths)  # v2.8.0：纯花束图片也可补充到会话窗口内订单
 
         # 规则 1：电话+地址齐全 -> 自动建单
         if has_phone and has_addr:
@@ -764,10 +815,17 @@ def _print_result(r: Result, as_json: bool) -> None:
         print('【预检】%s — %s' % ('通过' if r.success else '失败', r.city))
     else:
         print('【建单】%s' % ('成功' if r.success else '失败'))
+    if r.image_analysis:
+        ia = r.image_analysis
+        print('  图片检索花材简要说明：%s' % (ia.get('materials') or '未命中具体花材'))
+        if ia.get('match_name'):
+            print('  匹配商品：%s（相似度 %.1f%%）' % (ia['match_name'], float(ia.get('match_score') or 0) * 100))
     if r.order:
         o = r.order
         print('  收货人：%s  电话：%s' % (o.get('receiver'), o.get('phone')))
         print('  地址：%s  送达：%s' % (o.get('address'), o.get('delivery')))
+        if o.get('customer_message'):
+            print('  客户留言(打印)：%s' % o['customer_message'])
     for c in r.checks:
         print('  %s %s — %s' % ('OK ' if c['ok'] else '?? ', c['item'], c['detail']))
     if r.poi:
@@ -990,13 +1048,18 @@ def _cli(argv: Optional[List[str]] = None) -> int:
             r = c.append_message(args.order_id, read_msg(args), city=args.city,
                                  image_paths=getattr(args, 'image', None))
         elif args.cmd == 'image':
-            text = c.parse_image(args.path)
-            if not text.strip():
-                r = Result(success=False, action='image', error='图片未识别出文字')
+            # v2.8.0：一张图片代表一束花，先通过图片检索花材简要说明；
+            # 只有含电话+地址的订单截图才按整条消息建单，纯花束图只输出花材供建单/补充。
+            ia = c.analyze_image(args.path)
+            if not ia['is_order_screenshot']:
+                r = Result(success=True, action='image', dry_run=bool(args.dry_run),
+                           goods=[ia['bouquet']], image_analysis=ia,
+                           logs=['一张图片代表一束花，已检索花材简要说明；'
+                                 '补齐电话+地址后配合 --image 建单，或用 append 补充到已有订单'])
             else:
-                # v2.3.1：OCR 建单的同时，把原图本身附加到订单（不只转文字）
-                r = c.create(text, city=args.city, dry_run=args.dry_run,
+                r = c.create(ia['ocr_text'], city=args.city, dry_run=args.dry_run,
                              image_paths=[args.path])
+                r.image_analysis = ia
         else:
             return 2
     _print_result(r, getattr(args, 'json', False))
