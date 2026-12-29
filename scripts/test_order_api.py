@@ -435,28 +435,44 @@ class TestV280BouquetImageAndSelfOrder(unittest.TestCase):
         self.assertIn('满天星', goods[0]['name'])
         self.assertTrue(o['products'][0].get('direct_material'))
 
-    def test_self_order_price_always_visible(self):
+    def test_self_order_price_defaults_to_zero(self):
+        # v2.9.2：自动进单不写价格 —— 消息没写价时单价/总价一律 0，由人工后台补
         import myt_auto as core
         o = api.parse_message(MSG_STD)
         poi = {'name': '财富天街', 'address': '文化路', 'longitude': '106.0', 'latitude': '30.8'}
         goods = core._build_goods_list(o)
-        self.assertGreater(goods[0]['price'], 0, '自建订单单价不得为 0')
+        self.assertEqual(goods[0]['price'], 0, '未报价商品单价必须写 0')
         fd = dict(core._order_fd(o, poi, goods))
-        self.assertGreater(int(fd['total_price']), 0, '自建订单总价不得为 0，否则界面不展示价格')
+        self.assertEqual(int(fd['total_price']), 0, '未报价订单总价必须为 0')
+        self.assertFalse(any(g['price'] for g in goods))
+        # 消息明确写了单价才照填（沿用带「商品：… 82元」的原文格式）
+        o2 = api.parse_message('金泉路，金泉玉都五栋三单元，杨 清18783900556，晚上八点左右送，\n'
+                               '商品：33支红玫瑰花束 82元')
+        g2 = core._build_goods_list(o2)
+        self.assertEqual(g2[0]['price'], 8200, '客户明确报价时应照填')
+        # 基础单占位商品同样不写价
         with mock.patch.object(core, 'dedupe_check', return_value=None), \
              mock.patch.object(core, '_post_order_edit',
                                return_value=('{"errno":1,"data":{"id":"123"}}', False)) as post:
             oid, msg = core.create_base_order(o, poi)
         self.assertEqual(oid, '123')
-        base_fd = dict(post.call_args[0][0])
-        self.assertGreater(int(base_fd['total_price']), 0, '基础单占位商品也必须有价格')
-        # 改单时详情总价为 0 也要按 goods 重算
-        detail = {'goods': [{'goods_name': '花束', 'goods_price': '8800', 'number': '1'}],
-                  'total_price': '0'}
+        self.assertEqual(int(dict(post.call_args[0][0])['total_price']), 0)
+        # 改单：商品价 0 时总价必须跟着归 0，不能沿用详情里的旧总价
+        detail = {'goods': [{'goods_name': '花束', 'goods_price': '0', 'number': '1'}],
+                  'total_price': '2000'}
         with mock.patch.object(core, 'fetch_order_detail', return_value=(detail, None)), \
-             mock.patch.object(core, '_post_order_edit', return_value=('{"errno":1,"data":{"id":"123"}}', False)):
+             mock.patch.object(core, '_post_order_edit',
+                               return_value=('{"errno":1,"data":{"id":"123"}}', False)) as post:
             ok, msg = core.update_order('123')
         self.assertTrue(ok, msg)
+        self.assertEqual(int(dict(post.call_args[0][0])['total_price']), 0)
+        detail2 = {'goods': [{'goods_name': '花束', 'goods_price': '8800', 'number': '1'}],
+                   'total_price': '0'}
+        with mock.patch.object(core, 'fetch_order_detail', return_value=(detail2, None)), \
+             mock.patch.object(core, '_post_order_edit',
+                               return_value=('{"errno":1,"data":{"id":"123"}}', False)) as post:
+            ok, msg = core.update_order('123')
+        self.assertEqual(int(dict(post.call_args[0][0])['total_price']), 8800)
 
     def test_customer_message_goes_to_user_remark(self):
         import myt_auto as core
@@ -478,6 +494,182 @@ class TestV280BouquetImageAndSelfOrder(unittest.TestCase):
         self.assertTrue(ok)
         fd2 = dict(post.call_args[0][0])
         self.assertEqual(fd2['user_remark'], '祝开业大吉')
+
+
+class TestPickupOrder(unittest.TestCase):
+    """v2.9.0 回归：到店自取订单（delivery_type=1 + 自提门店，免配送地址）。"""
+
+    MSG = '手提水果花篮，客户到店自取，晚上6点自动建单'
+    SHOP = {'id': '34998', 'title': '尚品花业', 'city': '511300', 'mobile': '0817-2798050',
+            'address': '尚品花业(二店)', 'address_detail': '西河南路277号',
+            'longitude': '106.079989', 'latitude': '30.794363',
+            'gcj02_longitude': '106.073585', 'gcj02_latitude': '30.788065'}
+
+    def test_pickup_parse_detects_fulfillment(self):
+        o = api.parse_message(self.MSG)
+        self.assertEqual(o['fulfillment'], 'pickup')
+        self.assertEqual(o['products'][0]['name'], '手提水果花篮')
+        self.assertIn('晚上', o['delivery'])
+
+    def test_pickup_verify_all_ok_without_phone_address(self):
+        o = api.parse_message(self.MSG)
+        checks = api.MaiyatianClient().verify(o)
+        self.assertTrue(all(c.ok for c in checks),
+                        '到店自取缺电话/地址不算缺项：%s' % [(c.item, c.ok, c.detail) for c in checks])
+
+    def test_pickup_order_fd_uses_shop_fields(self):
+        import myt_auto as core
+        o = api.parse_message(self.MSG)
+        fd = dict(core._order_fd(o, self.SHOP, core._build_goods_list(o)))
+        self.assertEqual(fd['delivery_type'], '1')
+        self.assertEqual(fd['shop_id'], '34998')
+        self.assertEqual(fd['shop_name'], '尚品花业')
+        self.assertEqual(fd['map_address'], '西河南路277号')
+        self.assertEqual(fd['phone'], '0817-2798050', '缺电话时用门店电话占位')
+        self.assertEqual(fd['real_name'], '客户')
+
+    def test_pickup_create_skips_address_resolution(self):
+        import myt_auto as core
+        msg = self.MSG
+        with mock.patch.object(core, 'ensure_browser'), \
+             mock.patch.object(core, 'ensure_login', return_value=True), \
+             mock.patch.object(core, 'resolve_pickup_shop', return_value=(self.SHOP, 'ok')) as shop_fn, \
+             mock.patch.object(core, 'resolve_address') as addr_fn, \
+             mock.patch.object(core, 'lookup_goods'), \
+             mock.patch.object(core, 'dedupe_check', return_value=None), \
+             mock.patch.object(core, '_post_order_edit',
+                               return_value=('{"errno":1,"data":{"id":"777"}}', False)) as post, \
+             mock.patch.object(core, 'restore_origin_page'):
+            with api.MaiyatianClient() as c:
+                r = c.create(msg)
+        self.assertTrue(r.success, r.error)
+        self.assertEqual(r.order_id, '777')
+        addr_fn.assert_not_called()
+        shop_fn.assert_called_once()
+        fd = dict(post.call_args[0][0])
+        self.assertEqual(fd['delivery_type'], '1')
+        self.assertEqual(fd['shop_id'], '34998')
+
+    def test_pickup_auto_entry_creates_without_phone(self):
+        fake = api.Result(success=True, action='create_fast', order_id='888')
+        # 单元测试不得写真实会话文件（否则后续 auto 消息会误补到假订单 888）
+        with mock.patch.object(api.MaiyatianClient, 'create_fast', return_value=fake) as cf, \
+             mock.patch.object(api, '_session_save') as ss:
+            d = api.auto_handle_message(self.MSG, cfg={'auto_create': True, 'session_window_minutes': 30})
+        self.assertTrue(d.get('success'))
+        self.assertEqual(d.get('order_id'), '888')
+        cf.assert_called_once()
+        ss.assert_called_once_with('888')
+
+    def test_pickup_image_does_not_add_second_product(self):
+        # v2.9.1：消息已写商品时，实拍图只随订单附加，不额外追加图片商品
+        o = api.parse_message('17765551137，手提水果花篮，客户到店自取，晚上6点自动建单')
+        n0 = len(o['products'])
+        api.merge_image_bouquet(o, ['dummy.jpg'])
+        self.assertEqual(len(o['products']), n0, '已有商品不应再被图片追加第二件')
+        self.assertEqual(o['products'][0]['name'], '手提水果花篮')
+        # 无商品的消息仍走图片检索补一束花
+        o2 = api.parse_message('17765551137，客户到店自取，晚上6点')
+        o2['products'] = []
+        with mock.patch.object(api.core, 'match_bouquet_by_image',
+                               return_value={'name': '花束', 'qty': '1',
+                                             'direct_material': True, 'from_image': True}) as mb:
+            api.merge_image_bouquet(o2, ['dummy.jpg'])
+        mb.assert_called_once()
+        self.assertEqual(len(o2['products']), 1)
+
+    def test_delivery_time_at_just_passed_is_immediate(self):
+        import myt_auto as core
+        now = datetime.datetime.now()
+        s = '今天 %d:%02d' % (now.hour, now.minute)
+        ts = int(core.delivery_time_unix(s))
+        self.assertLess(abs(ts - now.timestamp()), 180, '刚到点的时刻不应被推后 2 小时')
+
+
+class TestV210LocationShareAndAddrGuard(unittest.TestCase):
+    """v2.10.0 回归：位置分享地址 / 空地址标签吞行 / 两对花篮换算 / 错配 POI 拦截 / 道路级退化定位。"""
+    RAW = ('[位置] 四川润庭雅筑建设发展有限公司\n\n'
+           '收货人姓名：何雯\n收货人电话：13980880124\n收或人地址：\n'
+           '配送时间：10点前必须送到\n订货人电话：13980880124\n两对花篮')
+
+    def test_location_share_becomes_address_not_delivery_line(self):
+        o = api.parse_message(self.RAW)
+        self.assertEqual(o['address'], '四川润庭雅筑建设发展有限公司')
+        self.assertEqual(o['delivery'], '指定时间 10:00')
+        self.assertEqual(o['phone'], '13980880124')
+        self.assertEqual(o['receiver'], '何雯')
+
+    def test_pair_baskets_converted_to_pieces(self):
+        o = api.parse_message(self.RAW)
+        self.assertEqual(o['products'][0]['name'], '花篮')
+        self.assertEqual(o['products'][0]['qty'], '4个')
+        self.assertTrue(all(ok for _, ok, _ in api.core.verify(o)),
+                        api.core.verify(o))
+
+    def test_empty_address_label_does_not_eat_next_line(self):
+        o = api.parse_message('收货人：张三\n电话：13800000000\n地址：\n配送时间：明天上午9点\n开业花篮1个')
+        self.assertNotIn('配送时间', o['address'])
+
+    def test_pair_quantity_cn_numerals(self):
+        o = api.parse_message('李四 13800000000 地址：财富天街麻爪爪 一对开业花篮')
+        self.assertEqual(o['products'][0]['name'], '开业花篮')
+        self.assertEqual(o['products'][0]['qty'], '2个')
+
+    def test_resolver_rejects_unrelated_garbage(self):
+        import myt_auto as core
+        payload = {'errno': 1, 'data': [
+            {'name': '10点酒吧', 'city': '南充市', 'address': '惠泉路192号',
+             'latitude': '30.8', 'longitude': '106.1'}]}
+        o = {'address': '配送时间：10点前必须', 'door': '', 'original': '配送时间：10点前必须'}
+        with mock.patch.object(core, 'js_fetch_get', return_value=payload), \
+             mock.patch.object(core, '_load_addr_alias', return_value={}):
+            poi, info = core.resolve_address(o)
+        self.assertIsNone(poi)
+        self.assertIn('无匹配POI', info)
+
+    def test_resolver_rejects_similar_company_but_different_name(self):
+        import myt_auto as core
+        payload = {'errno': 1, 'data': [
+            {'name': '翠庭雅筑', 'city': '南充市', 'address': '草市街141号附近',
+             'latitude': '31.3', 'longitude': '106.0'}]}
+        o = {'address': '四川润庭雅筑建设发展有限公司', 'door': '', 'original': '四川润庭雅筑建设发展有限公司'}
+        with mock.patch.object(core, 'js_fetch_get', return_value=payload), \
+             mock.patch.object(core, '_load_addr_alias', return_value={}):
+            poi, info = core.resolve_address(o)
+        self.assertIsNone(poi)
+
+    def test_resolver_alias_road_fallback(self):
+        import myt_auto as core
+        alias = {'四川润庭雅筑建设发展有限公司': '南充市顺庆区荆溪街道府荆中路二段33号2层3号'}
+        road_path = '/order/map/?query=' + core._urlenc('府荆中路') + '&'
+
+        def fake_get(path):
+            if path.startswith(road_path):
+                return {'errno': 1, 'data': [
+                    {'name': '水性科天装饰', 'city': '南充市', 'address': '府荆中路100号',
+                     'latitude': '30.864215', 'longitude': '106.127745'},
+                    {'name': '美宇·书香澜庭-1栋', 'city': '南充市', 'address': '府荆中路一段19号',
+                     'latitude': '30.859851', 'longitude': '106.123003'}]}
+            return {'errno': 1, 'data': [
+                {'name': '荆溪街道', 'city': '南充市', 'address': '四川省南充市顺庆区',
+                 'latitude': '30.858279', 'longitude': '106.117393'},
+                {'name': '南充市顺庆区政府荆溪街道办事处', 'city': '南充市', 'address': '荆顺路1号',
+                 'latitude': '30.858294', 'longitude': '106.117344'}]}
+
+        o = {'address': '四川润庭雅筑建设发展有限公司', 'door': '', 'original': '四川润庭雅筑建设发展有限公司'}
+        with mock.patch.object(core, 'js_fetch_get', side_effect=fake_get), \
+             mock.patch.object(core, '_load_addr_alias', return_value=alias):
+            poi, info = core.resolve_address(o)
+        self.assertIsNotNone(poi, info)
+        self.assertEqual(poi['name'], '美宇·书香澜庭-1栋')
+        self.assertEqual(poi['_road_fallback'], '府荆中路')
+        self.assertIn('府荆中路二段33号', poi['address'])
+        self.assertIn('府荆中路', info)
+
+    def test_extract_road(self):
+        import myt_auto as core
+        self.assertEqual(core._extract_road('南充市顺庆区荆溪街道府荆中路二段33号2层3号')[0], '府荆中路')
+        self.assertEqual(core._extract_road('四川润庭雅筑建设发展有限公司'), ('', ''))
 
 
 class TestCLI(unittest.TestCase):

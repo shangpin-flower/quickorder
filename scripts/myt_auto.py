@@ -58,9 +58,9 @@ ACCOUNT, PASSWORD = _load_credentials()
 DEFAULT_CITY = os.environ.get('MYT_CITY', '南充')
 CITY_ADCODE = {'南充': '511300'}
 
-# v2.8.0：自建订单（channel_id=other）价格兜底。消息价格 > 商品库 SKU > 图片检索命中价 > 本兜底价。
-# 单价为 0 时麦芽田后台不展示价格，故自建单必须有正金额（可用 MYT_DEFAULT_PRICE 覆盖）。
-DEFAULT_SELF_ORDER_PRICE = float(os.environ.get('MYT_DEFAULT_PRICE', '20') or 20)
+# v2.9.2：自动进单一律不写价格 —— 只有客户消息里明确写了单价才照填，其余（商品库价/图片命中价/兜底）全部写 0。
+# 总价与商品单价由后台人工补，避免系统用默认金额替客户报价。
+DEFAULT_SELF_ORDER_PRICE = float(os.environ.get('MYT_DEFAULT_PRICE', '0') or 0)
 
 # v2.8.0：花材词库（按长度降序匹配，长词优先，用于图片/文本检索后的简要花材说明）
 FLOWER_TOKENS = (
@@ -155,6 +155,24 @@ def norm_time(t):
     return t
 
 PHONE_RE = re.compile(r'(?<!\d)1[3-9]\d{9}(?!\d)')
+# v2.9.0：到店自取关键词（客户上门取货，无配送地址）
+PICKUP_RE = re.compile(r'到店自[取提]|到店取|自[取提]|自己[来去]?取|来店[取拿提]|上门自[取提]')
+
+def _cn_to_int(s):
+    """中文/阿拉伯数字转整数（1~99），无法识别返回 0。"""
+    s = str(s or '').strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    d = {'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
+         '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+    if s == '十':
+        return 10
+    if '十' in s:
+        a, b = s.split('十', 1)
+        return (d.get(a, 1) if a else 1) * 10 + (d.get(b, 0) if b else 0)
+    return d.get(s, 0)
 
 def parse_message(raw):
     text = raw.strip()
@@ -181,8 +199,17 @@ def parse_message(raw):
     text = re.sub(r'(\d{1,2})点半', r'\1:30', text)
     r = {'receiver':'', 'phone':'', 'booker':'', 'address':'', 'door':'',
          'delivery':'', 'store':'其他', 'products':[], 'remark':'',
-         'customer_message':'', 'original':text}
+         'customer_message':'', 'fulfillment':'', 'original':text}
+    # v2.10.0：微信「[位置] 商家名」——位置分享的名称即收货地址（正文常无地址标签或地址留空）
+    loc_share = ''
+    for _lm in re.finditer(r'\[(?:位置|定位|location|地图)\][ \t]*([^\n]+)', text):
+        _cand = _lm.group(1).strip(' ，,')
+        if _cand:
+            loc_share = _cand
     segs = split_segments(text)
+    # v2.9.0：到店自取订单（无配送地址；建单走 delivery_type=1 + 自提门店）
+    if PICKUP_RE.search(text):
+        r['fulfillment'] = 'pickup'
 
     m = PHONE_RE.search(text)
     r['phone'] = m.group(0) if m else ''
@@ -198,7 +225,12 @@ def parse_message(raw):
         r['receiver'] = label_val(r'收\s*货\s*人?\s*姓\s*名\s*([^，,。;；\n\d]{2,8})')
     if r['receiver']:
         r['receiver'] = re.sub(r'^(收货人?|联系人|客户|买家|订购人?|收件人?)', '', r['receiver']).strip() or r['receiver']
-    labeled_addr = label_val(r'地\s*址[：:]\s*([^，,。;；\n]+)')
+    # v2.10.0：① 冒号后只取同行内容 —— 旧版 \s* 会吞掉换行，把空地址标签的下一行
+    # 「配送时间：10点前必须送到」误当地址；② 空/缺失时回退到微信位置分享名称。
+    _m_la = re.search(r'地[ \t]*址[ \t]*[：:][ \t]*([^\n，,。;；]*)', text)
+    labeled_addr = _m_la.group(1).strip() if _m_la else ''
+    if not labeled_addr and loc_share:
+        labeled_addr = loc_share
     # v2.6.0：备注取整行而非截到第一个逗号（祝福语常被中文逗号切断）
     # v2.8.0：区分「客户留言」（写 user_remark 打印留言框）与「内部备注」（仅 system_remark）；
     # 一行里可同时出现多个标签（如「客户留言：…；客服备注：…」），按标签边界切分。
@@ -271,6 +303,9 @@ def parse_message(raw):
             cand = cand.strip()
             if not cand or len(cand) < 4 or cand == r['receiver']:
                 continue
+            # v2.10.0：带字段标签的行（配送时间/电话/备注等）绝不参与地址启发式
+            if re.match(r'^(配送时间|送达时间|期望送达|预约时间|送货时间|收货人|订货人|预定人|电话|手机号?|备注|留言|贺卡)', cand):
+                continue
             if addr_keys.search(cand) and len(cand) > len(best):
                 best = cand
         labeled_addr = best
@@ -316,6 +351,8 @@ def parse_message(raw):
     prod_re1 = re.compile(r'([\u4e00-\u9fa5A-Za-z0-9＋+\(\)（），、]{2,60}?)\s*[xX*×by]\s*(\d{1,3})\s*(束|支|朵|个|盒|份|箱|斤|瓶|杯|扎)?')
     prod_re2 = re.compile(r'(\d{1,3})\s*(束|支|朵|个|盒|份|箱|斤|瓶|杯|扎)\s*的?\s*([\u4e00-\u9fa5]{2,15})')
     prod_re3 = re.compile(r'([\u4e00-\u9fa5]{2,15})\s*(\d{1,3})\s*(束|支|朵|个|盒|份|箱|斤|瓶|杯|扎)')
+    # v2.10.0：花篮/花束常按「对」计价（一对=2 个），「两对花篮」→ 花篮 x4个
+    prod_pair_re = re.compile(r'^([0-9一二两三四五六七八九十]{1,2})\s*对\s*([\u4e00-\u9fa5]{0,6}?(?:花篮|花束|花圈|花牌|绿植|盆栽))$')
     consumed = {r['receiver'], r['phone'], r['booker'], r['address'], r['door'], r['remark'], labeled_addr}
     price_re = re.compile(r'(\d+(?:\.\d+)?)\s*元')
     for idx, seg in enumerate(segs):
@@ -323,6 +360,14 @@ def parse_message(raw):
             continue
         if r['phone'] and r['phone'] in seg:
             continue
+        # v2.10.0：「两对花篮」等按对计数的商品 → 换算为个数（1 对 = 2 个）
+        _mp = prod_pair_re.match(seg.strip())
+        if _mp and not re.search(r'号码|电话|手机|地址|收货', seg):
+            _n = _cn_to_int(_mp.group(1))
+            if _n > 0:
+                r['products'].append({'name': _mp.group(2), 'qty': '%d个' % (_n * 2), 'price': None})
+                consumed.add(seg)
+                continue
         # v2.8.0：无显式 xN 的详细花材组合（「红玫瑰19枝+满天星1扎+尤加利2枝」）
         # 优先直接作为商品栏内容，不被数量正则拆成单个花材
         combo_tokens = set(FLOWER_TOKEN_RE.findall(seg))
@@ -440,11 +485,20 @@ def verify(order):
     def add(item, ok, detail):
         checks.append((item, ok, detail))
 
-    add('手机号', bool(order['phone']) and order['phone'] in orig, order['phone'] or '未识别')
-    add('收货人', bool(order['receiver']) and order['receiver'] in orig, order['receiver'] or '未识别')
-    add('地址', bool(order['address']) and order['address'][:4] in orig, order['address'] or '未识别')
-    add('门牌号', (not order['door']) or order['door'] in orig.replace(' ', ''), order['door'] or '无')
-    add('期望送达', bool(order['delivery']), order['delivery'])
+    if order.get('fulfillment') == 'pickup':
+        # v2.9.0：到店自取不核对配送地址；电话/收货人缺省按占位值处理
+        add('取货方式', True, '客户到店自取')
+        add('手机号', (not order['phone']) or order['phone'] in orig,
+            order['phone'] or '未提供（占位：门店电话）')
+        add('收货人', (not order['receiver']) or order['receiver'] in orig,
+            order['receiver'] or '未提供（占位：客户）')
+        add('自提时间', bool(order['delivery']), order['delivery'])
+    else:
+        add('手机号', bool(order['phone']) and order['phone'] in orig, order['phone'] or '未识别')
+        add('收货人', bool(order['receiver']) and order['receiver'] in orig, order['receiver'] or '未识别')
+        add('地址', bool(order['address']) and order['address'][:4] in orig, order['address'] or '未识别')
+        add('门牌号', (not order['door']) or order['door'] in orig.replace(' ', ''), order['door'] or '无')
+        add('期望送达', bool(order['delivery']), order['delivery'])
     if order['products']:
         for p in order['products']:
             if p.get('direct_material'):
@@ -455,7 +509,10 @@ def verify(order):
             else:
                 name_ok = p['name'] in orig
                 qty_base = re.sub(r'[束支朵个盒份箱斤瓶杯扎]', '', p['qty'])
-                qty_ok = qty_base in orig
+                # v2.9.0：未写数量的商品默认 qty=1，不再要求原文出现「1」
+                # v2.10.0：「两对花篮」按对计数，个数=对数×2，原文只有对数
+                qty_ok = (qty_base in orig or qty_base == '1'
+                          or (qty_base.isdigit() and int(qty_base) % 2 == 0 and '对' in orig))
             add('商品: ' + p['name'], name_ok and qty_ok, 'x' + p['qty'] + ('' if p['price'] is None else ' 单价' + str(p['price']) + '元'))
     else:
         add('商品明细', False, '未识别到商品，请人工补充')
@@ -851,12 +908,96 @@ def js_fetch_get(path_and_query, retries=1):
     return data
 
 
+ADDR_ALIAS_FILE = os.path.join(os.path.expanduser('~'), '.workbuddy', '.myt_addr_alias.json')
+
+
+def _load_addr_alias():
+    """v2.10.0：地址别名表（位置分享名/工商登记名/简称 → 可解析的正式地址）。
+    文件：~/.workbuddy/.myt_addr_alias.json，JSON 对象 {别名: 正式地址}。"""
+    try:
+        with open(ADDR_ALIAS_FILE, encoding='utf-8') as f:
+            d = json.load(f)
+        return {str(k).strip(): str(v).strip() for k, v in (d or {}).items() if k and v}
+    except Exception:
+        return {}
+
+
+def _alpha_only(s):
+    return re.sub(r'[^\u4e00-\u9fa5A-Za-z]', '', s or '')
+
+
+def _lcs_str(a, b):
+    """两串的最长公共子串（字符串短，DP 足够快）。"""
+    if not a or not b:
+        return ''
+    best, end = 0, 0
+    dp = [0] * (len(b) + 1)
+    for i, ca in enumerate(a, 1):
+        prev = 0
+        for j, cb in enumerate(b, 1):
+            cur = dp[j]
+            dp[j] = prev + 1 if ca == cb else 0
+            if dp[j] > best:
+                best, end = dp[j], j
+            prev = cur
+    return b[end - best:end]
+
+
+def _lcs_len(a, b):
+    return len(_lcs_str(a, b))
+
+
+# 纯行政区划锚点（只有省市区/街道/镇村，没有具体地点名）不算有效匹配
+_ADMIN_ONLY_RE = re.compile(r'^[\u4e00-\u9fa5]{0,10}?(?:省|市|区|县|街道|镇|乡|社区|村)$')
+
+
+_REGION_PREFIX_RE = re.compile(r'^(四川省?|南充市?|顺庆区?|高坪区?|嘉陵区?|西充县?|南部县?|营山县?|蓬安县?|仪陇县?|阆中市?)')
+_ORG_SUFFIX_RE = re.compile(r'(有限责任公司|股份有限公司|有限公司|公司|工作室|经营部|商行|门市部?)$')
+
+
+def _org_core(target_alpha):
+    """单位名称（以公司/工作室等结尾）返回去掉地区前缀与机构后缀的核心字号；否则返回空串。"""
+    # 已带门牌/道路的完整地址（如「…府荆中路二段33号…有限公司」）不是纯单位名，不做字号匹配
+    if re.search(r'(?:路|街|巷|道|号|栋|幢|单元|室|层|楼|小区|花园|广场|大厦|公寓|村|组)',
+                 target_alpha or ''):
+        return ''
+    if not _ORG_SUFFIX_RE.search(target_alpha or ''):
+        return ''
+    s = target_alpha
+    for _ in range(3):
+        s2 = _REGION_PREFIX_RE.sub('', s)
+        if s2 == s:
+            break
+        s = s2
+    return _ORG_SUFFIX_RE.sub('', s)
+
+
+def _extract_road(text):
+    """从地址中抽取道路名与剩余部分：「南充市顺庆区荆溪街道府荆中路二段33号」→（「府荆中路」，「二段33号」）。"""
+    q = re.sub(r'[\s()（）]', '', text or '')
+    q = re.sub(r'^(四川省)?(南充市)?', '', q)
+    q = re.sub(r'^[\u4e00-\u9fa5]{1,4}?(?:区|县|市)', '', q)
+    q = re.sub(r'^[\u4e00-\u9fa5]{1,4}?(?:街道|镇|乡)', '', q)
+    m = re.match(r'([\u4e00-\u9fa5]{1,6}?(?:大道|路|街|巷|道))(.*)$', q)
+    if not m:
+        return '', ''
+    return m.group(1), m.group(2)
+
+
 def resolve_address(order, city=None):
     city = city or DEFAULT_CITY
     adcode = CITY_ADCODE.get(city, '')
     region = '&region=' + adcode if adcode else ''
     query = (order['address'] or '') + (order['door'] or '')
     q = query.replace(' ', '') or order['original'][:12]
+    # v2.10.0：先查别名表（位置分享的商家名/工商登记名地图库常无 POI，用正式地址解析）
+    _alias = _load_addr_alias()
+    _alias_addr = _alias.get(q) or _alias.get((order.get('address') or '').strip())
+    if _alias_addr:
+        order = dict(order)
+        order['address'], order['door'] = _alias_addr, ''
+        query = _alias_addr
+        q = _alias_addr.replace(' ', '')
     raw = js_fetch_get('/order/map/?query=%s&use_gcj02=1%s&f=json' % (_urlenc(q), region))
     j = raw if isinstance(raw, dict) else None
     if j is None:
@@ -872,11 +1013,132 @@ def resolve_address(order, city=None):
     if not pois:
         return None, '未在%s区域内找到该地址（定位已强制%s，请核对地址）' % (city, city)
     target = (order['address'] + order['door']).replace(' ', '')
+    target_alpha = _alpha_only(target)
+    org_core = _org_core(target_alpha)
+    door = (order.get('door') or '').replace(' ', '')
+    want_b = re.search(r'(\d{1,3})\s*栋', door)
+    want_u = re.search(r'(\d{1,3})\s*单元', door)
     def score(p):
         s = (p.get('name', '') + p.get('address', ''))
-        return difflib.SequenceMatcher(None, target, s).ratio() + (0.3 if order['address'] and order['address'][:4] in s else 0)
-    pois.sort(key=score, reverse=True)
-    return pois[0], '%s区域内 %d 个候选中按相似度选取' % (city, len(pois))
+        v = difflib.SequenceMatcher(None, target, s).ratio() + (0.3 if order['address'] and order['address'][:4] in s else 0)
+        # 楼栋/单元优先于纯文本相似度：命中门牌楼栋 +2.0、单元 +1.0，明确不符扣分
+        nm = p.get('name', '')
+        got_b = re.search(r'(\d{1,3})\s*栋', nm)
+        got_u = re.search(r'(\d{1,3})\s*单元', nm)
+        if want_b:
+            if got_b and int(got_b.group(1)) == int(want_b.group(1)):
+                v += 2.0
+            elif got_b:
+                v -= 2.0
+        if want_u:
+            if got_u and int(got_u.group(1)) == int(want_u.group(1)):
+                v += 1.0
+            elif got_u:
+                v -= 1.0
+        return v
+
+    def _is_match(p):
+        """v2.10.0：候选必须与目标地址有真实文字锚点，杜绝旧版纯相似度把
+        「配送时间…」选成「10点酒吧」、把「润庭雅筑」选成「翠庭雅筑」这类错配。"""
+        pname = _alpha_only(p.get('name') or '')
+        blurb = pname + _alpha_only(p.get('address') or '')
+        if org_core:
+            # 单位名称：候选必须完整包含字号（或候选字号本身被目标完整包含）
+            return org_core in blurb or (len(pname) >= 3 and pname in org_core)
+        # 街道/镇/乡/村等行政区划级 POI 太粗（如「荆溪街道」「荆溪街道办事处」只到街道办），
+        # 或最长公共子串只是「XX市/区/街道」这类行政区划锚点，都不算真实匹配，
+        # 让带门牌的地址走道路级定位，坐标更贴近实际门牌
+        if re.search(r'(?:街道|镇|乡|村|社区|委员会|办事处|政府|居委会|村委会|派出所|服务中心)(?:办事处)?$', pname):
+            return False
+        anchor = max((_lcs_str(pname, target_alpha),
+                      _lcs_str(_alpha_only(p.get('address') or ''), target_alpha)), key=len)
+        # 2 字锚点太松（「荆溪宾馆」对「荆溪街道…」也会命中），除非 POI 全名就在目标地址里
+        if len(anchor) < 3 and not (len(pname) >= 2 and pname in target_alpha):
+            return False
+        if _ADMIN_ONLY_RE.match(anchor):
+            return False
+        return True
+
+    matched = [p for p in pois if _is_match(p)]
+    if matched:
+        matched.sort(key=score, reverse=True)
+        return matched[0], '%s区域内 %d 个候选中按相似度选取' % (city, len(matched))
+
+    # v2.10.0：地图库无精确 POI → 按道路名退化定位（如「府荆中路二段33号」→「府荆中路」），
+    # 订单地址栏保留完整真实地址，仅坐标取道路附近最近的候选。
+    road, rest = _extract_road(target)
+    if road:
+        raw2 = js_fetch_get('/order/map/?query=%s&use_gcj02=1%s&f=json' % (_urlenc(road), region))
+        j2 = raw2 if isinstance(raw2, dict) else None
+        if j2 is None:
+            try:
+                j2 = json.loads(raw2)
+            except Exception:
+                j2 = None
+        cands = []
+        if isinstance(j2, dict) and j2.get('errno') == 1:
+            for p in (j2.get('data') or []):
+                if city not in (p.get('city') or ''):
+                    continue
+                blurb = (p.get('name') or '') + (p.get('address') or '')
+                if road in blurb:
+                    cands.append(p)
+        if cands:
+            want_seg = re.search(r'([一二三四五六七八九十东西南北中]{1,3}段)', rest or '')
+            want_seg = want_seg.group(1) if want_seg else ''
+            want_no = re.search(r'(\d{1,4})号', rest or target)
+            want_no = int(want_no.group(1)) if want_no else None
+
+            def _road_rank(p):
+                blurb = (p.get('address') or '') + (p.get('name') or '')
+                seg_ok = 1 if (want_seg and want_seg in blurb) else 0
+                nm = re.search(r'(\d{1,4})号', blurb)
+                diff = abs(int(nm.group(1)) - want_no) if (nm and want_no is not None) else 99999
+                return (seg_ok, -diff)
+
+            cands.sort(key=_road_rank, reverse=True)
+            chosen = dict(cands[0])
+            shown = cands[0]
+            orig_addr = ((order['address'] or '') + (order.get('door') or '')).strip()
+            chosen['address'] = orig_addr          # 订单地址栏显示完整真实地址
+            chosen['_road_fallback'] = road
+            return chosen, ('无精确POI，按道路「%s」定位到「%s」（%s）%s；发单前请核对定位'
+                            % (road, shown.get('name'), shown.get('address') or '',
+                               '，已按门牌号就近选取' if want_no is not None and org_core == '' else ''))
+    return None, ('地址「%s」在%s地图库中无匹配POI（候选均不相关），已中止建单；'
+                  '请补充附近地标或核对地址（可在 ~/.workbuddy/.myt_addr_alias.json 配置地址别名）'
+                  % (target, city))
+
+def resolve_pickup_shop(order, shop_id=None):
+    """v2.9.0：到店自取 —— 读取门店列表并选定自提门店。
+
+    选取规则：MYT_PICKUP_SHOP_ID / shop_id 指定 > 消息里点名的门店 > 推荐门店 > 第一家。
+    返回 (shop_dict, info) 或 (None, 错误原因)。"""
+    raw = js_fetch_get('/order/getShopsWithRec/?f=json&channel_id=0&longitude=0&latitude=0'
+                       '&gcj02_latitude=0&gcj02_longitude=0&use_gjc02=1')
+    try:
+        j = raw if isinstance(raw, dict) else json.loads(raw)
+    except Exception:
+        return None, '门店列表接口返回异常: ' + str(raw)[:120]
+    if not isinstance(j, dict) or j.get('errno') != 1:
+        msg = j.get('message', '') if isinstance(j, dict) else ''
+        return None, '门店列表获取失败: ' + str(msg)
+    shops = [s for s in (j.get('data') or []) if s.get('id')]
+    if not shops:
+        return None, '当前账号没有可用的自提门店'
+    want = str(shop_id or os.environ.get('MYT_PICKUP_SHOP_ID') or '').strip()
+    if want:
+        for s in shops:
+            if str(s.get('id')) == want:
+                return s, '按指定门店 ID %s 选取' % want
+        return None, '未找到指定的自提门店 ID %s' % want
+    text = order.get('original') or ''
+    pick = next((s for s in shops if s.get('title') and str(s['title']) in text), None)
+    if pick is None and len(shops) > 1:
+        pick = next((s for s in shops if s.get('is_recommend')), None)
+    pick = pick or shops[0]
+    return pick, '共 %d 家门店，选中自提门店「%s」（%s）' % (
+        len(shops), pick.get('title'), pick.get('address_detail') or '')
 
 def _urlenc(s):
     from urllib.parse import quote
@@ -931,7 +1193,9 @@ def delivery_time_unix(delivery_str):
             base = base + datetime.timedelta(days=1)
         t = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if t <= now:
-            t = now + datetime.timedelta(hours=2)
+            # v2.9.0：刚到点的时刻（15 分钟内，如定时建单 18:00 整写「晚上6点」）
+            # 视为立即，不再推后 2 小时（否则 18:00:05 建单自提时间变成 20:00）
+            t = now if (now - t).total_seconds() <= 900 else now + datetime.timedelta(hours=2)
     return str(int(t.timestamp()))
 
 def build_internal_remark(order):
@@ -1083,13 +1347,15 @@ def match_bouquet_by_image(image_path, catalog=None, thumb_loader=None):
 
 
 def _resolve_goods_price_cents(p, catalog_price=None):
-    """自建订单价格解析：消息价 > 商品库价 > 兜底价，保证后台展示价格。"""
-    for v in (p.get('price'), catalog_price):
-        try:
-            if v is not None and float(v) > 0:
-                return int(round(float(v) * 100))
-        except (TypeError, ValueError):
-            continue
+    """v2.9.2：自动进单不写价格。消息里明确写了单价才照填；商品库价/兜底一律 0（人工在后台补价）。
+
+    catalog_price 参数保留仅为兼容旧调用，不再使用。"""
+    try:
+        v = p.get('price')
+        if v is not None and float(v) > 0:
+            return int(round(float(v) * 100))
+    except (TypeError, ValueError):
+        pass
     return int(round(DEFAULT_SELF_ORDER_PRICE * 100))
 
 
@@ -1143,18 +1409,13 @@ def lookup_goods(order):
         if thumb.startswith('//'):
             thumb = 'https:' + thumb
         p['thumb'] = thumb
-        if not p.get('price'):
-            for sku in (best.get('skus') or []):
-                pv = sku.get('price')
-                if pv and float(pv) > 0:
-                    p['price'] = round(float(pv) / 100, 2)
-                    break
+        # v2.9.2：不再用商品库 SKU 价回填单价（自动进单一律不写价，人工后台补）
         print('  图片匹配：%s -> %s%s' % (
             p['name'], best.get('name', '')[:24], ' (已带图)' if thumb else ''))
 
 def _build_goods_list(order):
     """解析结果 → 麦芽田 goods 数组（create/enrich 共用）。
-    v2.8.0：详细花材组合直接落商品栏；单价缺失时用自建订单兜底价，避免 0 元不展示价格。"""
+    v2.9.2：详细花材组合直接落商品栏；单价缺省写 0（不替客户报价）。"""
     goods = []
     for p in order['products']:
         price_cents = _resolve_goods_price_cents(p)
@@ -1273,17 +1534,38 @@ def _order_fd(order, poi, goods, total_cents=0, image_urls=None):
     goods_sum = sum(int(g.get('price') or 0) * int(g.get('number') or 1) for g in (goods or []))
     if not total_cents or int(total_cents) <= 0:
         total_cents = goods_sum or int(round(DEFAULT_SELF_ORDER_PRICE * 100))
+    if order.get('fulfillment') == 'pickup':
+        # v2.9.0：到店自取 —— delivery_type=1 + 自提门店；坐标取门店坐标；
+        # 电话缺失时用门店电话占位（麦芽田表单手机号必填），店铺地址写入地址/取货地址
+        sh = poi or {}
+        order_phone = order.get('phone') or sh.get('mobile') or ''
+        addr_detail = sh.get('address_detail') or sh.get('address') or ''
+        delivery_type = '1'
+        shop_id, shop_name = str(sh.get('id') or '0'), sh.get('title') or ''
+        map_address = addr_detail
+        address_val = (addr_detail + ' ' + (order.get('door') or '')).strip()
+        lon, lat = str(sh.get('longitude') or '0.00'), str(sh.get('latitude') or '0.00')
+        glon = str(sh.get('gcj02_longitude') or lon)
+        glat = str(sh.get('gcj02_latitude') or lat)
+    else:
+        order_phone = order.get('phone', '')
+        delivery_type = '0'
+        shop_id, shop_name = '0', ''
+        map_address = poi.get('name', '')
+        address_val = (poi.get('address', '') + ' ' + (order.get('door') or '')).strip()
+        lon, lat = str(poi.get('longitude', '0.00')), str(poi.get('latitude', '0.00'))
+        glon, glat = lon, lat
     fd = [
-        ('id', '0'), ('shop_id', '0'), ('shop_name', ''), ('city', ''), ('status', ''),
+        ('id', '0'), ('shop_id', shop_id), ('shop_name', shop_name), ('city', ''), ('status', ''),
         ('channel_id', 'other'), ('remark_id', '0'), ('extend_code', ''),
-        ('real_name', order.get('receiver') or '客户'), ('phone', order.get('phone', '')),
+        ('real_name', order.get('receiver') or '客户'), ('phone', order_phone),
         ('phone_extend', order.get('booker') or ''),
         ('send_time', str(int(time.time()))),
-        ('delivery_type', '0'), ('delivery_time', delivery_time_unix(order.get('delivery') or '立即送达')),
-        ('map_address', poi.get('name', '')),
-        ('address', (poi.get('address', '') + ' ' + (order.get('door') or '')).strip()),
-        ('longitude', poi.get('longitude', '0.00')), ('latitude', poi.get('latitude', '0.00')),
-        ('gcj02_longitude', poi.get('longitude', '0.00')), ('gcj02_latitude', poi.get('latitude', '0.00')),
+        ('delivery_type', delivery_type), ('delivery_time', delivery_time_unix(order.get('delivery') or '立即送达')),
+        ('map_address', map_address),
+        ('address', address_val),
+        ('longitude', lon), ('latitude', lat),
+        ('gcj02_longitude', glon), ('gcj02_latitude', glat),
         ('total_price', str(total_cents)),
         # v2.8.0：客户留言写入 user_remark（跑腿可见、打印在留言框）；
         # 内部备注/原话留档仍写 system_remark，两者分流不混淆。
@@ -1491,7 +1773,8 @@ def update_order(order_id, image_urls=None, goods=None, system_remark=None, lock
                  phone=None, real_name=None, user_remark=None):
     """修改已建订单。改进4：locked_fields 写入 disallow_modify_fields[]，
     本次未改动的关键字段声明为禁止修改，防止覆盖他人并发编辑。
-    v2.8.0：支持写 user_remark（打印留言框），并在原总价为 0 时按 goods 重算价格。"""
+    v2.8.0：支持写 user_remark（打印留言框）。
+    v2.9.2：total_price 始终按 goods 重算（不再保留详情里的旧总价）。"""
     detail, err = fetch_order_detail(order_id)
     if err:
         return False, err
@@ -1506,12 +1789,9 @@ def update_order(order_id, image_urls=None, goods=None, system_remark=None, lock
     # v2.6.0：未显式传 goods 时，服务端字段需转换成提交字段，否则单价被清零
     goods_val = goods if goods is not None else [_to_submit_goods(g) for g in (detail.get('goods') or [])]
     goods_sum = sum(int(x.get('price') or 0) * int(x.get('number') or 1) for x in goods_val)
-    total_cents = g('total_price', '0')
-    try:
-        if not int(total_cents or 0) and goods_sum:
-            total_cents = str(goods_sum)
-    except (TypeError, ValueError):
-        total_cents = str(goods_sum or int(round(DEFAULT_SELF_ORDER_PRICE * 100)))
+    # v2.9.2：总价一律按商品清单重算（自动单不写价格 → 商品价 0 时总价跟着归 0，
+    # 不能沿用旧 total_price 残留的正数金额）
+    total_cents = str(goods_sum)
     fd = [
         ('id', str(order_id)), ('shop_id', str(g('shop_id', '0'))), ('shop_name', g('shop_name')),
         ('city', g('city')), ('status', g('status')), ('channel_id', g('channel_id', 'other')),
@@ -1671,15 +1951,24 @@ def main():
         sys.exit(1)
     phase('连接+站点检查')
 
-    print('【4/5】解析配送地址坐标（定位：%s，进单前强制校验）' % (args.city or DEFAULT_CITY))
-    poi, info = resolve_address(order, args.city)
-    if not poi:
-        print('  ❌ ' + info); sys.exit(1)
-    if (args.city or DEFAULT_CITY) not in (poi.get('city') or ''):
-        print('  ❌ 定位校验失败：%s 不在 %s 区域' % (poi.get('city'), args.city or DEFAULT_CITY))
-        sys.exit(1)
-    phase('地址解析（含登录态校验）')
-    print('  ✅ 定位已确认：%s | %s %s — %s' % (poi.get('city'), poi.get('name'), poi.get('address'), info))
+    if order.get('fulfillment') == 'pickup':
+        print('【4/5】读取自提门店（客户到店自取，免配送地址）')
+        poi, info = resolve_pickup_shop(order)
+        if not poi:
+            print('  ❌ ' + str(info)); sys.exit(1)
+        phase('自提门店（含登录态校验）')
+        print('  ✅ 自提门店：%s（%s）— %s' % (
+            poi.get('title'), poi.get('address_detail'), info))
+    else:
+        print('【4/5】解析配送地址坐标（定位：%s，进单前强制校验）' % (args.city or DEFAULT_CITY))
+        poi, info = resolve_address(order, args.city)
+        if not poi:
+            print('  ❌ ' + info); sys.exit(1)
+        if (args.city or DEFAULT_CITY) not in (poi.get('city') or ''):
+            print('  ❌ 定位校验失败：%s 不在 %s 区域' % (poi.get('city'), args.city or DEFAULT_CITY))
+            sys.exit(1)
+        phase('地址解析（含登录态校验）')
+        print('  ✅ 定位已确认：%s | %s %s — %s' % (poi.get('city'), poi.get('name'), poi.get('address'), info))
 
     if args.dry_run:
         print('【5/5】dry-run 模式：跳过创建订单')

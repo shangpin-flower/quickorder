@@ -14,7 +14,7 @@ examples_en:
   - "Forward a WeChat message containing a delivery address and time — auto-trigger order creation without saying 'create order'"
   - "/quickorder 周容，19848755162，蓝光香江国际二期四区1栋601，明天上午送，红玫瑰x11束"
   - "Send an order screenshot and ask to auto-create the order"
-version: 2.8.0
+version: 2.10.0
 author: 老板
 agent_created: true
 ---
@@ -63,7 +63,8 @@ agent_created: true
 2. **备注分流（v2.8.0 更新）**：客户留言/贺卡祝福写 `user_remark`（跑腿可见、打印在留言框）；内部备注、客服备注、原话留档写 `system_remark`。无客户留言时 `user_remark` 留空
 3. 进单前逐项核对，未识别项按规则 0 用占位值补齐，不中断建单、不反问用户
 4. 只建单不自动发单
-5. **图片与详情（v2.8.0）**：一张图片代表一束花，通过图片检索商品库/详情中的同款花束并输出简要花材说明；客户提供详细花材组合时直接填入订单商品栏，不被商品库通用名覆盖；自建订单价格按「消息价 > 商品库价 > 图片命中价 > 兜底价（默认 ¥20，可用 `MYT_DEFAULT_PRICE` 覆盖）」解析，保证后台展示价格
+5. **图片与详情（v2.8.0）**：一张图片代表一束花，通过图片检索商品库/详情中的同款花束并输出简要花材说明；客户提供详细花材组合时直接填入订单商品栏，不被商品库通用名覆盖；**价格不写（v2.9.2）**：只有客户消息里明确写了单价才照填，其余一律写 0（商品库价不再回填、无兜底价），由人工在后台补价
+6. **到店自取（v2.9.0）**：消息含「到店自取 / 到店提 / 自提 / 自取」即判为自提订单（`fulfillment=pickup`）：不需要配送地址与电话，`delivery_type=1`，自提门店取账号门店列表（默认第一间「尚品花业」南充西河南路277号，可用 `MYT_PICKUP_SHOP_ID` 指定）；缺电话用门店电话占位、缺收货人用「客户」；自提时间取消息里的时刻（如「晚上6点」→ 今天 18:00）。定时建单用 WorkBuddy 一次性自动化到点执行同一 `create` 命令
 
 ## 环境依赖
 
@@ -71,6 +72,45 @@ agent_created: true
 - Python 包 `rapidocr_onnxruntime`（图片订单 OCR）
 - 凭据（v2.1.0 起不再硬编码在代码里）：环境变量 `MYT_ACCOUNT`/`MYT_PASSWORD`，或本地文件 `C:\Users\超哥\.workbuddy\.myt_credentials.json`（JSON：`account`/`password` 字段）。凭据缺失且登录态失效时脚本会明确报错指引配置
 - 环境变量可选覆盖：`MYT_CITY`、`CDP_SKILL_DIR`
+
+## 更新记录（v2.10.0，2026-12-29 —— 微信位置分享地址 / 空地址标签吞行 / 错配 POI 拦截 / 花篮按对换算）
+
+**缺陷（客户「两对花篮」单一直进不去）**：① 微信「[位置] 四川润庭雅筑建设发展有限公司」不被识别，正文「收或人地址：」为空时 `地址[：:]\s*` 的 `\s*` 吞掉换行，把下一行「配送时间：10点前必须送到」当成地址；② 纯相似度选点把该串选成「10点酒吧（惠泉路192号）」，核对清单仍全绿；公司名选中同音的「翠庭雅筑/金龙雅筑」等外县 POI；③「两对花篮」建成「两对花篮 x1」，未换算 1 对=2 个。
+
+**修复**：① 识别 `[位置]/[定位]/[location]` 行作为地址来源，空地址标签回退位置名；地址取值改同一行 `[ \t]*` 且带标签行（配送时间/电话/备注等）禁入地址启发式；② `resolve_address` 加文字锚点门槛（≥3 字公共子串或 POI 全名在目标内；单位名须包含字号；行政区划级 POI 不算命中），不匹配即中止不建单；精确 POI 缺失时按道路名退化定位（`府荆中路二段33号`→`府荆中路`，按段/门牌就近取点），订单地址栏保留完整真实地址，核对信息注明「无精确POI…发单前核对」；③ 新增地址别名表 `~/.workbuddy/.myt_addr_alias.json`（`{位置分享名/登记名: 正式地址}`），位置分享名地图库无 POI 时按别名解析；④「两对/一对+花篮等」换算为个数；`verify` 同步认可按对计数。
+**验证**：`selftest` 53 项 PASS（新增 8 项 v2.10.0 回归），`run_checks.py` PASS；实测该单自动入口（含图片）成功建单 13650602538（何雯，4 个花篮，10:00，图片已写商品图，单价 0）。
+
+## 更新记录（v2.9.2，2026-12-26 —— 自动进单不写价格，默认 0）
+
+**需求**：自动建单不得替客户写价。此前无报价时按兜底价 ¥20 写入，并会用商品库 SKU 价回填。
+
+**改动**：
+1. `DEFAULT_SELF_ORDER_PRICE` 默认 `0`（`MYT_DEFAULT_PRICE` 可覆盖）。
+2. `_resolve_goods_price_cents()` 只认消息里明确写的单价；`catalog_price` 入参废弃不用。`lookup_goods()` 不再用 SKU 价回填 `p['price']`。
+3. `update_order()` 的 `total_price` 一律按 goods 重算，不再沿用详情里的旧总价（否则商品价改 0 后总价仍留在旧金额）。
+4. 实测：麦芽田后台接受单价 0 / 总价 0（已把订单 13636382113 改到 0 并回读确认 `total_price=0`）。
+
+**验证**：`selftest` 45 项 PASS（新增 `test_self_order_price_defaults_to_zero`：无报价单价/总价 0、明确报价照填 82 元、基础单占位商品 0、改单总价按 goods 重算）。
+
+## 更新记录（v2.9.1，2026-12-26 —— 自取单消息已写商品时图片不再追加第二件商品）
+
+**缺陷**：v2.8.0 的 `merge_image_bouquet` 无条件把图片检索出的花束商品拼到商品栏前面；消息已写明商品（如「手提水果花篮」）并附实拍图时，会建成两条商品。
+
+**修复**：`order_api.merge_image_bouquet` 在消息已有商品时直接返回（图片仍由 `--image` 链路写入 `media_images` 与 `goods[0].thumb`），仅当商品为空时才用图片检索结果补一束花。新增回归 1 项，`selftest` 45 项 PASS。
+
+## 更新记录（v2.9.0，2026-12-26 —— 到店自取订单 + 定时建单）
+
+**需求**：客户到店自取（无配送地址/电话）的订单此前建不了（解析无地址 → 地址解析失败中断）；「晚上6点自动建单」这类定时需求无落地方式。
+
+**改动**：
+1. **到店自取（delivery_type=1）**：`parse_message` 识别「到店自取/自提」写 `fulfillment='pickup'`；`verify()` 改为核对取货方式 + 自提时间，不再要求配送地址；新增 `resolve_pickup_shop()` 读 `/order/getShopsWithRec/` 选门店（消息点名 > `MYT_PICKUP_SHOP_ID` > 推荐 > 第一间）；`_order_fd()` 对自取单填 `delivery_type=1` + `shop_id/shop_name` + 门店地址与 gcj02 坐标，缺电话用门店电话占位、缺收货人用「客户」。
+2. **自动入口**：`auto_handle_message` 识别到「自取 + 商品/备注」即走 `create_fast`；`order_api` 的 `create / create_fast / create_from_order` 自提订单跳过地址解析改用门店（`_resolve_dest`）。
+3. **刚到点不推后**：`delivery_time_unix` 对 15 分钟内刚到的时刻按「立即」处理（否则 18:00:05 建「晚上6点」自提会被推到 20:00）。
+4. **核对**：未写数量的商品默认 x1，不再判成未核对项。
+
+**定时建单**：WorkBuddy 一次性自动化（`scheduledAt` 到点）执行 `python scripts/order_api.py create "<原文>" --json`；发单仍留人工。
+
+**验证**：`selftest` 44 项全过（新增 6 项自取回归：解析 / 核对 / 表单字段 / 跳过地址解析 / 自动入口 / 刚过时刻）。`run_checks.py` PASS（preview 配送单不受影响）。
 
 ## 更新记录（v2.8.0，2026-12-26 —— 图片↔详情检索、花材直填、自建订单价格、打印留言框）
 

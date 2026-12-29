@@ -71,7 +71,7 @@ if _HERE not in sys.path:
 
 import myt_auto as core  # noqa: E402
 
-__version__ = '1.1.0'   # v2.3.1：全链路支持订单图片附加（media_images）
+__version__ = '1.2.1'   # v2.9.2：自动进单不写价格（默认 0，仅消息明确报价才填）
 
 
 # ============================ 数据结构 ============================
@@ -96,6 +96,7 @@ class Order:
     products: List[Dict[str, Any]] = field(default_factory=list)
     remark: str = ''
     customer_message: str = ''
+    fulfillment: str = ''   # v2.9.0：'pickup' = 客户到店自取（免配送地址）
     original: str = ''
 
     @classmethod
@@ -184,16 +185,20 @@ def analyze_image(image_path: str, catalog=None, thumb_loader=None) -> dict:
 def merge_image_bouquet(order_d: Dict[str, Any], image_paths: Optional[List[str]],
                         catalog=None, thumb_loader=None) -> Dict[str, Any]:
     """v2.8.0：把图片检索到的花材简要说明写入订单商品栏（1 张图 = 1 束花）。
-    客户已提供详细花材组合时不覆盖。"""
+    客户已提供详细花材组合时不覆盖。
+    v2.9.1：消息已写明商品（如「手提水果花篮」）时，图片只作为订单实拍图附加
+    （写入 media_images / goods[0].thumb），不再额外追加一条图片商品。"""
     if not image_paths:
         return order_d
     existing = order_d.get('products') or []
     if any(p.get('direct_material') for p in existing):
         return order_d
+    if existing:
+        return order_d
     bouquets = [core.match_bouquet_by_image(p, catalog=catalog, thumb_loader=thumb_loader)
                 for p in image_paths[:1]]  # 一张主图代表一束花，避免多图被拆成多商品
     if bouquets:
-        order_d['products'] = bouquets + [p for p in existing if not p.get('from_image')]
+        order_d['products'] = bouquets
     return order_d
 
 
@@ -288,20 +293,13 @@ class MaiyatianClient:
                               dry_run=dry_run, error='麦芽田登录失败或需图形验证码',
                               logs=list(self.logs))
 
-            poi, info = self._call(core.resolve_address, order_d, city)
-            if not poi:
+            poi, info, dest_err = self._resolve_dest(order_d, city)
+            if dest_err:
                 return Result(success=False, action='create', city=city,
-                              order=order_d,
+                              order=order_d, poi=poi,
                               checks=[asdict(c) for c in checks], all_ok=all_ok,
                               address_info=str(info), dry_run=dry_run,
-                              error='地址解析失败：' + str(info),
-                              logs=list(self.logs))
-            if city not in (poi.get('city') or ''):
-                return Result(success=False, action='create', city=city,
-                              order=order_d, poi=poi, address_info=str(info),
-                              checks=[asdict(c) for c in checks], all_ok=all_ok,
-                              dry_run=dry_run,
-                              error='定位校验失败：%s 不在 %s 区域' % (poi.get('city'), city),
+                              error=dest_err,
                               logs=list(self.logs))
 
             if dry_run:
@@ -336,6 +334,22 @@ class MaiyatianClient:
                           error='%s: %s' % (type(e).__name__, e),
                           logs=list(self.logs))
 
+    def _resolve_dest(self, order_d: Dict[str, Any], city: str):
+        """v2.9.0：解析目的地 —— 配送单解析收货地址 POI；到店自取单选门店。
+
+        返回 (poi_or_shop, info, error)。error 为空表示成功。"""
+        if order_d.get('fulfillment') == 'pickup':
+            shop, info = self._call(core.resolve_pickup_shop, order_d)
+            if not shop:
+                return None, str(info), '自提门店获取失败：' + str(info)
+            return shop, str(info), None
+        poi, info = self._call(core.resolve_address, order_d, city)
+        if not poi:
+            return None, str(info), '地址解析失败：' + str(info)
+        if city not in (poi.get('city') or ''):
+            return poi, str(info), '定位校验失败：%s 不在 %s 区域' % (poi.get('city'), city)
+        return poi, str(info), None
+
     def create_fast(self, message: str, city: Optional[str] = None,
                     image_paths: Optional[List[str]] = None) -> Result:
         """改进4：渐进式建单。电话+地址到位立即建基础单（商品占位「代配商品」），
@@ -347,7 +361,8 @@ class MaiyatianClient:
             merge_image_bouquet(order_d, image_paths)
             checks = _checks_to_dataclass(order_d)
             all_ok = all(c.ok for c in checks)
-            if not order_d.get('phone') or not order_d.get('address'):
+            if order_d.get('fulfillment') != 'pickup' and (
+                    not order_d.get('phone') or not order_d.get('address')):
                 return Result(success=False, action='create_fast', city=city,
                               order=order_d, checks=[asdict(c) for c in checks],
                               all_ok=all_ok, error='电话或地址缺失，不满足渐进式建单条件',
@@ -361,18 +376,12 @@ class MaiyatianClient:
                               all_ok=all_ok, error='麦芽田登录失败或需图形验证码',
                               logs=list(self.logs))
 
-            poi, info = self._call(core.resolve_address, order_d, city)
-            if not poi:
-                return Result(success=False, action='create_fast', city=city,
-                              order=order_d, checks=[asdict(c) for c in checks],
-                              all_ok=all_ok, address_info=str(info),
-                              error='地址解析失败：' + str(info), logs=list(self.logs))
-            if city not in (poi.get('city') or ''):
+            poi, info, dest_err = self._resolve_dest(order_d, city)
+            if dest_err:
                 return Result(success=False, action='create_fast', city=city,
                               order=order_d, poi=poi, address_info=str(info),
                               checks=[asdict(c) for c in checks], all_ok=all_ok,
-                              error='定位校验失败：%s 不在 %s 区域' % (poi.get('city'), city),
-                              logs=list(self.logs))
+                              error=dest_err, logs=list(self.logs))
 
             # v2.6.0：基础单先行，图片上传后移到补全阶段，缩短拿到订单号的时间
             image_urls: List[str] = []
@@ -469,7 +478,7 @@ class MaiyatianClient:
         d['products'] = prods
         d.setdefault('original', json.dumps(d, ensure_ascii=False))
         for k in ('receiver', 'phone', 'booker', 'address', 'door',
-                  'delivery', 'store', 'remark'):
+                  'delivery', 'store', 'remark', 'fulfillment'):
             d.setdefault(k, '' if k != 'store' else '其他')
         d.setdefault('delivery', d.get('delivery') or '立即送达')
 
@@ -480,13 +489,11 @@ class MaiyatianClient:
             if not login_ok:
                 return Result(success=False, action='create', city=city, order=d,
                               error='麦芽田登录失败或需图形验证码', logs=list(self.logs))
-            poi, info = self._call(core.resolve_address, d, city)
-            if not poi:
+            poi, info, dest_err = self._resolve_dest(d, city)
+            if dest_err:
                 return Result(success=False, action='create', city=city, order=d,
-                              error='地址解析失败：' + str(info), logs=list(self.logs))
-            if city not in (poi.get('city') or ''):
-                return Result(success=False, action='create', city=city, order=d,
-                              poi=poi, error='定位校验失败', logs=list(self.logs))
+                              poi=poi, address_info=str(info),
+                              error=dest_err, logs=list(self.logs))
             oid, msg = self._call(core.create_order, d, poi)
             if not oid:
                 return Result(success=False, action='create', city=city, order=d,
@@ -682,8 +689,11 @@ def auto_handle_message(message: str, city: Optional[str] = None,
                            or order_d.get('customer_message') or order_d.get('door')
                            or image_paths)  # v2.8.0：纯花束图片也可补充到会话窗口内订单
 
-        # 规则 1：电话+地址齐全 -> 自动建单
-        if has_phone and has_addr:
+        # 规则 1：配送单 电话+地址齐全 -> 自动建单；到店自取单识别到商品/备注即建单
+        is_pickup = order_d.get('fulfillment') == 'pickup'
+        if (has_phone and has_addr) or (is_pickup and (
+                order_d.get('products') or order_d.get('remark')
+                or order_d.get('customer_message'))):
             if not cfg.get('auto_create', True):
                 d = c.preview(message, city=city).to_dict()
                 d['action_taken'] = 'preview（auto_create=false：仅核对，不建单）'
@@ -692,7 +702,8 @@ def auto_handle_message(message: str, city: Optional[str] = None,
             d = r.to_dict()
             if r.success and r.order_id:
                 _session_save(r.order_id)
-                d['action_taken'] = 'create_fast（识别到电话+地址，已自动建单%s；窗口期内后续消息将自动补充到该单）' % (
+                d['action_taken'] = 'create_fast（识别到%s，已自动建单%s；窗口期内后续消息将自动补充到该单）' % (
+                    '到店自取' if is_pickup else '电话+地址',
                     '，已附加 %d 张图片' % len(r.image_urls) if r.image_urls else '')
             else:
                 d['action_taken'] = 'create_fast'
@@ -829,7 +840,10 @@ def _print_result(r: Result, as_json: bool) -> None:
     for c in r.checks:
         print('  %s %s — %s' % ('OK ' if c['ok'] else '?? ', c['item'], c['detail']))
     if r.poi:
-        print('  定位：%s | %s %s' % (r.poi.get('city'), r.poi.get('name'), r.poi.get('address')))
+        if (r.order or {}).get('fulfillment') == 'pickup':
+            print('  自提门店：%s（%s）' % (r.poi.get('title'), r.poi.get('address_detail')))
+        else:
+            print('  定位：%s | %s %s' % (r.poi.get('city'), r.poi.get('name'), r.poi.get('address')))
     if r.goods:
         for g in r.goods:
             print('  商品：%s x%s  图：%s' % (
@@ -853,7 +867,10 @@ def _print_auto(d: Dict[str, Any], as_json: bool) -> None:
     o = d.get('order') or {}
     if o:
         print('  收货人：%s  电话：%s' % (o.get('receiver') or '未识别', o.get('phone') or '未识别'))
-        print('  地址：%s  送达：%s' % (o.get('address') or '未识别', o.get('delivery')))
+        if o.get('fulfillment') == 'pickup':
+            print('  取货方式：到店自取  自提时间：%s' % o.get('delivery'))
+        else:
+            print('  地址：%s  送达：%s' % (o.get('address') or '未识别', o.get('delivery')))
         for p in o.get('products') or []:
             print('  商品：%s x%s' % (p.get('name'), p.get('qty')))
     for c in d.get('checks') or []:
